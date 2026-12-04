@@ -44,10 +44,10 @@ class RoomThermostat(LinkingThermostatEntity, ClimateEntity):
 
     @property
     def assumed_state(self) -> bool:
-        """Mark startup values as cached until the controller confirms them."""
+        """Mark startup values as cached until this panel reports live state."""
         return bool(
-            self.hub.startup_cache_active
-            and not self.hub.available
+            not super().available
+            and self.hub.startup_cache_active
             and self.hub.has_startup_cached_measurements(self.mac_hex)
         )
 
