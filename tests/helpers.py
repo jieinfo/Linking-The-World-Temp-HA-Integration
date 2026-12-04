@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from typing import TypeAlias
 
 from custom_components.linking_the_world_temp_ha.protocol import (
     YasHcpDecoder,
@@ -14,8 +13,8 @@ from custom_components.linking_the_world_temp_ha.protocol import (
     tlv,
 )
 
-FrameReply: TypeAlias = YasHcpFrame | bytes | None
-CommandHandler: TypeAlias = Callable[[YasHcpFrame], Awaitable[None] | None]
+type FrameReply = YasHcpFrame | bytes | None
+type CommandHandler = Callable[[YasHcpFrame], Awaitable[None] | None]
 CLIENT_CLOSE_TIMEOUT = 0.25
 HANDSHAKE_READY_TIMEOUT = 1
 
@@ -77,7 +76,7 @@ class FakeMC7021Server:
             server.close()
             try:
                 await asyncio.wait_for(server.wait_closed(), CLIENT_CLOSE_TIMEOUT)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
         # Stop accepting before dropping the client. Otherwise the integration
         # can reconnect while asyncio is tearing down the listening sockets.
@@ -122,7 +121,7 @@ class FakeMC7021Server:
             writer.close()
             try:
                 await asyncio.wait_for(writer.wait_closed(), CLIENT_CLOSE_TIMEOUT)
-            except (asyncio.TimeoutError, OSError):
+            except (TimeoutError, OSError):
                 # A Home Assistant config-entry removal may already have closed
                 # the peer. Do not let the fixture teardown wait forever for a
                 # TCP FIN that the test runtime will never deliver.

@@ -1,5 +1,24 @@
 # Linking The World Temp HA changelog
 
+## 1.6.0 - Config flow modernization, graded persistence, command optimizations, and hub refactor
+
+- **Config Flow 现代化与体验优化**：
+  - Options Flow 迁移至 `OptionsFlowWithReload`，移除 `__init__.py` 中的通用 `_async_reload_entry` update listener；`reauth` / `reconfigure` 统一使用 HA 原生 `async_update_reload_and_abort(...)`（消除 HA 2026.12 弃用风险并保持单次重载）。
+  - 连接表单与重认证表单密码字段升级为 `TextSelector(type=PASSWORD)` 掩码输入框。
+  - 主机地址校验支持合法单段局域网主机名（如 `mc7021`），同时继续严格校验 IPv4/IPv6 与 RFC 1123 标签。
+- **`PanelRegistry` 分级落盘策略**：
+  - 结构性变更（新面板发现、面板跨房间变更、首次有效测量缓存、房间重命名、过期面板删除）采用 `5s` 延迟保存；
+  - 例行上报、可用性更新、离线计时推进与后续测量缓存更新采用 `60s` 批量保存，显著降低长期运行写盘频率。
+- **命令调度与实体刷新优化**：
+  - 房间温控设定温度同值（含 `.5` 规范化后同值）跳过冗余 TCP 发送，自动取消过期的同目标待发温度队列，并在存在挂起命令或只读/离线状态下保持严格语义。
+  - 命令确认后通过 `asyncio.Event` 立即唤醒 `_async_session_loop` 派发后续队列命令，消除最多 0.25 秒轮询延迟。
+  - 设备名同步去重：仅由 `RoomThermostat` 单点监听并在名称未变化时 O(1) 短路，消除每次面板上报重复触发 3 次设备注册表查询。
+- **总控环境测量范围过滤**：
+  - 保持无符号协议解码不变，对总控温度（`0–60°C`）、湿度（`0–100%`）、PM2.5（`0–1000 µg/m³`）、CO₂（`0–10000 ppm`）增加独立物理范围过滤，单字段异常毛刺保留上次有效值并计入 `invalid_measurements`。
+- **代码架构与静态检查收紧**：
+  - 从 `hub.py` 拆分出 `command_dispatcher.py`（命令排队/节流/确认/重试引擎）与 `measurement_filter.py`（自动化中值滞回滤波），大幅精简 `hub.py`。
+  - `pyproject.toml` 收紧 `ruff` 规则（新增 `B`/`UP`/`PIE`）并启用 `mypy` `follow_imports = "normal"` 跨模块类型检查。
+
 ## 1.5.5 - Prevent startup unavailable flash before READY and protocol verification
 
 - 修复 HA 重启后早报房间面板仍会在启动数秒内短暂闪断为 `unavailable`、导致 HomeKit Bridge 漏掉湿度特征的问题：

@@ -302,6 +302,29 @@ class ThermostatState:
     available: bool = False
 
 
+SYSTEM_MEASUREMENT_LIMITS: dict[str, tuple[float, float]] = {
+    "temperature": (0.0, 60.0),
+    "humidity": (0.0, 100.0),
+    "pm25": (0.0, 1000.0),
+    "co2": (0.0, 10000.0),
+}
+
+
+def filter_valid_system_measurements(
+    total: dict[str, str | float | int],
+) -> dict[str, float | int]:
+    """Remove implausible total-system sensor spikes and return the dropped fields."""
+    invalid: dict[str, float | int] = {}
+    for field, (low, high) in SYSTEM_MEASUREMENT_LIMITS.items():
+        value = total.get(field)
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            continue
+        if not (low <= value <= high):
+            invalid[field] = value
+            total.pop(field, None)
+    return invalid
+
+
 def preserve_valid_thermostat_measurements(
     current: ThermostatState, previous: ThermostatState | None
 ) -> bool:
@@ -522,7 +545,7 @@ class AsyncMoorgenClient:
             self._reader_task = asyncio.create_task(
                 self._read_loop(self._inbox), name="linking-temp-mc7021-reader"
             )
-        except (OSError, TimeoutError, asyncio.TimeoutError) as error:
+        except (OSError, TimeoutError) as error:
             raise TcpConnectError(
                 f"Could not connect to MC7021 at {self.host}:{self.port}"
             ) from error
@@ -533,7 +556,7 @@ class AsyncMoorgenClient:
             await self._wait_for(1, 3, HELLO_TIMEOUT)
         except IncompatibleProtocol:
             raise
-        except (OSError, TimeoutError, asyncio.TimeoutError, ConnectionError) as error:
+        except (OSError, TimeoutError, ConnectionError) as error:
             raise HandshakeTimeout(
                 "MC7021 did not complete the hello exchange"
             ) from error
@@ -545,7 +568,7 @@ class AsyncMoorgenClient:
             reply = await self._wait_for_opcodes(2, {5, 6}, LOGIN_TIMEOUT)
         except IncompatibleProtocol:
             raise
-        except (OSError, TimeoutError, asyncio.TimeoutError, ConnectionError) as error:
+        except (OSError, TimeoutError, ConnectionError) as error:
             raise LoginTimeout("MC7021 did not complete the login exchange") from error
 
         if reply.opcode == 6:
@@ -658,7 +681,7 @@ class AsyncMoorgenClient:
                 "frames_resynchronized",
                 "bytes_discarded",
             ),
-            (current - previous for current, previous in zip(after, before)),
+            (current - previous for current, previous in zip(after, before, strict=False)),
             strict=True,
         ):
             if change > 0:
@@ -828,7 +851,7 @@ class AsyncMoorgenClient:
                 )
             try:
                 frame = await asyncio.wait_for(self._inbox.get(), remaining)
-            except asyncio.TimeoutError as error:
+            except TimeoutError as error:
                 raise TimeoutError(
                     f"MC7021 did not return kind={kind:#x}, opcode={opcodes}"
                 ) from error

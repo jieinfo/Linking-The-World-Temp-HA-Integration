@@ -142,7 +142,7 @@ async def test_room_panel_device_info_uses_registered_parent_device_id(
 
     hub.controller_device_id = None
     with pytest.raises(RuntimeError, match="Controller device was not registered"):
-        LinkingThermostatEntity(hub, mac_hex, "missing_parent").device_info
+        _ = LinkingThermostatEntity(hub, mac_hex, "missing_parent").device_info
 
 
 @pytest.mark.usefixtures("enable_custom_integrations")
@@ -1011,7 +1011,7 @@ async def test_energy_control_confirmation_is_independent_of_mode_and_scene(
                 await hub.async_set_energy_saving(enabled)
                 expected_state = "ON" if enabled else "OFF"
                 await _wait_for(
-                    lambda: hub.state.energy_saving == expected_state
+                    lambda expected=expected_state: hub.state.energy_saving == expected
                     and "system" not in hub._pending
                 )
                 expected_commands.append((6, int(enabled)))
@@ -1349,7 +1349,9 @@ async def test_fragmented_status_stress_and_rapid_setpoints_recover_to_latest_va
     hub = setup_integration.hub
     mac_hex = "ff00ffffffff01ff"
     await fake_controller.async_send_status(_system_status(hub, power=True, mode=1))
-    await fake_controller.async_send_status(_thermostat_status(hub, mac_hex))
+    await fake_controller.async_send_status(
+        _thermostat_status(hub, mac_hex, target=21)
+    )
     await _wait_for(lambda: hub.available and mac_hex in hub.thermostats)
     await hass.async_block_till_done()
     climate_entity = _entity_id(
@@ -1462,7 +1464,9 @@ async def test_thermostat_timeout_retries_once_and_accepts_the_late_ack(
     monkeypatch.setattr(hub_module, "SESSION_ACTIVE_INTERVAL", 0.01)
     mac_hex = "ff00ffffffff02ff"
     await fake_controller.async_send_status(_system_status(hub, power=True, mode=1))
-    await fake_controller.async_send_status(_thermostat_status(hub, mac_hex))
+    await fake_controller.async_send_status(
+        _thermostat_status(hub, mac_hex, target=21)
+    )
     await _wait_for(lambda: hub.available and mac_hex in hub.thermostats)
     await hass.async_block_till_done()
     climate_entity = _entity_id(
@@ -1753,3 +1757,97 @@ def test_startup_cache_applies_only_to_room_climate_not_automation_sensors(
     assert temp_sensor.assumed_state is False
     assert humidity_sensor.available is False
     assert humidity_sensor.assumed_state is False
+
+
+@pytest.mark.usefixtures("enable_custom_integrations")
+async def test_same_value_thermostat_temperature_skips_send_and_handles_queue(
+    hass, setup_integration, fake_controller
+):
+    """Unchanged setpoints skip wire sends, cancel stale temperature queues, and respect pending."""
+    hub = setup_integration.hub
+    mac_hex = "ff00ffffffff01ff"
+    await fake_controller.async_send_status(_system_status(hub, power=True, mode=1))
+    await fake_controller.async_send_status(
+        _thermostat_status(hub, mac_hex, target=22, power=True)
+    )
+    await _wait_for(lambda: hub.available and mac_hex in hub.thermostats)
+
+    sent_before = len(fake_controller.received_frames)
+    # Exact match and normalized half-degree match both skip wire transmission.
+    await hub.async_set_thermostat_temperature(mac_hex, 22)
+    await hub.async_set_thermostat_temperature(mac_hex, 22.5)
+    assert len(fake_controller.received_frames) == sent_before
+    assert hub.last_command_status.startswith("confirmed:")
+
+    # Cancels stale queued temperature intent while keeping unrelated queued power intent.
+    target = f"thermostat_{mac_hex}"
+    stale_temp_trace = hub.health.start_command(target, "target_temperature")
+    hub._queued[target] = [
+        QueuedCommand(
+            "temp",
+            target,
+            {"target_temperature": "25"},
+            bytes.fromhex(mac_hex),
+            3,
+            50,
+            trace_id=stale_temp_trace,
+        ),
+        QueuedCommand(
+            "power",
+            target,
+            {"power": "OFF"},
+            bytes.fromhex(mac_hex),
+            1,
+            None,
+        ),
+    ]
+    await hub.async_set_thermostat_temperature(mac_hex, 22)
+    assert [cmd.expected for cmd in hub._queued[target]] == [{"power": "OFF"}]
+    assert any(
+        item["result"] == "superseded" for item in hub.health.command_history({})
+    )
+    hub._queued.pop(target, None)
+
+    # When a different temperature command is already pending, setting back to 22 must queue.
+    await hub.async_set_thermostat_temperature(mac_hex, 25)
+    assert target in hub._pending
+    await hub.async_set_thermostat_temperature(mac_hex, 22)
+    assert [cmd.expected for cmd in hub._queued[target]] == [
+        {"target_temperature": "22"}
+    ]
+
+    # Read-only mode still rejects even an unchanged temperature request.
+    hub._pending.clear()
+    hub._queued.clear()
+    hub.allow_control = False
+    with pytest.raises(HomeAssistantError, match="只读"):
+        await hub.async_set_thermostat_temperature(mac_hex, 22)
+
+
+async def test_implausible_system_environment_values_preserve_prior_valid_readings(
+    hass, mock_config_entry
+):
+    """Out-of-range total-system sensor spikes keep last valid values and count anomalies."""
+    hub = LinkingTempHub(hass, mock_config_entry, HealthTracker())
+    hub.connected = True
+    hub.health.mark_stage(ConnectionStage.READY)
+
+    await hub._async_status_received(
+        _system_status(hub, power=True, temperature=25.5, humidity=54, pm25=12.0, co2=520)
+    )
+    assert hub.state.temperature == 25.5
+    assert hub.state.humidity == 54
+    assert hub.state.pm25 == 12.0
+    assert hub.state.co2 == 520
+
+    # Spike temperature and CO2 while humidity and PM2.5 remain valid.
+    await hub._async_status_received(
+        _system_status(
+            hub, power=True, temperature=6553.5, humidity=56, pm25=14.0, co2=65535
+        )
+    )
+    assert hub.state.temperature == 25.5
+    assert hub.state.humidity == 56
+    assert hub.state.pm25 == 14.0
+    assert hub.state.co2 == 520
+    assert hub.health.snapshot()["counters"]["invalid_measurements"] == 1

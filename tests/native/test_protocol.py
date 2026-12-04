@@ -374,6 +374,35 @@ class StatusTests(unittest.TestCase):
         self.assertIsNone(current.current_temperature)
         self.assertIsNone(current.humidity)
 
+    def test_system_measurement_filter_drops_only_implausible_environment_fields(
+        self,
+    ) -> None:
+        total: dict[str, str | float | int] = {
+            "power": "ON",
+            "mode": "cool",
+            "temperature": 6553.5,
+            "humidity": 55,
+            "pm25": 1500.0,
+            "co2": 65535,
+        }
+        dropped = protocol.filter_valid_system_measurements(total)
+        self.assertEqual(
+            dropped, {"temperature": 6553.5, "pm25": 1500.0, "co2": 65535}
+        )
+        self.assertEqual(total, {"power": "ON", "mode": "cool", "humidity": 55})
+
+        valid_boundary: dict[str, str | float | int] = {
+            "temperature": 0.0,
+            "humidity": 100,
+            "pm25": 1000.0,
+            "co2": 10000,
+        }
+        self.assertEqual(protocol.filter_valid_system_measurements(valid_boundary), {})
+        self.assertEqual(
+            valid_boundary,
+            {"temperature": 0.0, "humidity": 100, "pm25": 1000.0, "co2": 10000},
+        )
+
     def test_tlv_and_text_validation_rejects_partial_or_invalid_values(self) -> None:
         self.assertFalse(protocol.is_complete_tlv_body(b"\x01\x00"))
         self.assertEqual(protocol.parse_tlvs(b"\x01\x00\x02\x00x"), {})

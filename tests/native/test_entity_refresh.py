@@ -286,3 +286,33 @@ async def test_scoped_listener_removal_preserves_global_transaction_listeners(
     calls.clear()
     hub._notify()
     assert calls == []
+
+
+async def test_panel_report_deduplicates_device_registry_name_lookups(
+    hass, refresh_capture, monkeypatch
+):
+    """Routine panel reports must not trigger 3x device registry lookups per frame."""
+    from homeassistant.helpers import device_registry as dr
+
+    hub, _ = refresh_capture
+    lookups = 0
+    original_lookup = dr.async_get_device_id_by_identifier
+
+    def count_lookup(*args, **kwargs):
+        nonlocal lookups
+        lookups += 1
+        return original_lookup(*args, **kwargs)
+
+    monkeypatch.setattr(dr, "async_get_device_id_by_identifier", count_lookup)
+
+    # Routine report with unchanged room name -> zero device registry lookups.
+    await hub._async_status_received(_thermostat_status(hub, PANEL_ONE, current=26.3))
+    await hass.async_block_till_done()
+    assert lookups == 0
+
+    # Actual room rename -> exactly one lookup (from RoomThermostat only, not 3 entities).
+    await hub._async_frame_received(
+        YasHcpFrame(3, 8, 2, tlv(0x0030, b"r0100") + tlv(0x0036, b"Master"))
+    )
+    await hass.async_block_till_done()
+    assert lookups == 1

@@ -419,3 +419,58 @@ async def test_pending_command_waiting_for_pacing_does_not_poll_or_expire_before
         release_sleep.set()
         await asyncio.wait_for(task, timeout=0.5)
     client.send_command.assert_awaited_once()
+
+
+async def test_session_loop_wakes_immediately_when_pending_command_confirms(
+    hass, mock_config_entry, monkeypatch
+):
+    """Confirming a pending command dispatches queued work without waiting for poll interval."""
+    hub = LinkingTempHub(hass, mock_config_entry, HealthTracker())
+    hub.allow_control = True
+    hub.connected = True
+    hub.protocol_verified = True
+    hub.health.mark_stage(ConnectionStage.READY)
+    hub.command_min_interval = 0.0
+    mac_hex = "ff00ffffffff01ff"
+    hub.thermostats[mac_hex] = protocol.ThermostatState(
+        mac=bytes.fromhex(mac_hex),
+        room_id="r0100",
+        target_temperature=21,
+        current_temperature=24.0,
+        humidity=50,
+        power="ON",
+        available=True,
+    )
+    second_sent = asyncio.Event()
+    sent: list[int | None] = []
+
+    async def fake_send(_mac, _command, value=None, **_kwargs) -> None:
+        sent.append(value)
+        if len(sent) == 2:
+            second_sent.set()
+
+    client = Mock()
+    client.reader_alive = True
+    client.heartbeat = AsyncMock()
+    client.request_status = AsyncMock()
+    client.send_command = AsyncMock(side_effect=fake_send)
+    hub._client = client
+
+    # Use a very large active interval so polling would never dispatch in time.
+    monkeypatch.setattr(hub_module, "SESSION_ACTIVE_INTERVAL", 30.0)
+    monkeypatch.setattr(hub_module, "SESSION_IDLE_INTERVAL", 30.0)
+
+    await hub.async_set_thermostat_temperature(mac_hex, 23)
+    await hub.async_set_thermostat_temperature(mac_hex, 25)
+    loop_task = asyncio.create_task(hub._async_session_loop(client))
+    try:
+        await asyncio.sleep(0.05)
+        started = time.monotonic()
+        hub._confirm_pending(f"thermostat_{mac_hex}", {"target_temperature": "23"})
+        await asyncio.wait_for(second_sent.wait(), timeout=0.5)
+        assert time.monotonic() - started < 0.5
+        assert sent == [46, 50]
+    finally:
+        hub._stop.set()
+        hub._session_wakeup.set()
+        await asyncio.wait_for(loop_task, timeout=0.5)

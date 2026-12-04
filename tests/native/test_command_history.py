@@ -15,7 +15,7 @@ from tests.native.test_diagnostics import _CommandClient, _ready_command_hub
 
 def test_history_is_bounded_anonymous_and_copied():
     health = HealthTracker()
-    for index in range(35):
+    for _index in range(35):
         trace = health.start_command("thermostat_MAC-CANARY", "target_temperature")
         health.command_sent(trace)
         health.command_result(trace, "confirmed")

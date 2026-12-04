@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import re
 from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigEntryState, ConfigFlowResult
+from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 
 from .const import (
     CONF_ALLOW_CONTROL,
@@ -45,6 +51,8 @@ from .protocol import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_HOSTNAME_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_PASSWORD_SELECTOR = TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD))
 
 
 def _validate_host(host: str) -> str:
@@ -54,9 +62,13 @@ def _validate_host(host: str) -> str:
     try:
         return ipaddress.ip_address(host).compressed
     except ValueError:
-        if any(char.isspace() for char in host) or "." not in host:
-            raise vol.Invalid("invalid host")
-    return host.rstrip(".").lower()
+        normalized = host.rstrip(".").lower()
+        if not normalized or len(normalized) > 253:
+            raise vol.Invalid("invalid host") from None
+        labels = normalized.split(".")
+        if not all(_HOSTNAME_LABEL.match(label) for label in labels):
+            raise vol.Invalid("invalid host") from None
+        return normalized
 
 
 def _validate_client_id(value: str) -> str:
@@ -96,7 +108,7 @@ def _connection_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
             ): cv.string,
             vol.Required(
                 CONF_PASSWORD, default=defaults.get(CONF_PASSWORD, "")
-            ): cv.string,
+            ): _PASSWORD_SELECTOR,
             vol.Required(
                 CONF_CLIENT_ID, default=defaults.get(CONF_CLIENT_ID, DEFAULT_CLIENT_ID)
             ): cv.string,
@@ -151,7 +163,7 @@ def _reauth_schema(
                     if include_submitted_password
                     else ""
                 ),
-            ): cv.string,
+            ): _PASSWORD_SELECTOR,
         }
     )
 
@@ -181,38 +193,6 @@ class LinkingTempConfigFlow(  # type: ignore[call-arg]
             if entry_host == host and entry_port == port:
                 return entry
         return None
-
-    @callback
-    def _async_update_entry_and_abort(
-        self,
-        entry: config_entries.ConfigEntry,
-        *,
-        data_updates: Mapping[str, Any],
-        reason: str,
-        unique_id: str | None = None,
-        title: str | None = None,
-    ) -> ConfigFlowResult:
-        """Update once and ensure the entry reloads without duplicate listeners."""
-        changed = self.hass.config_entries.async_update_entry(
-            entry,
-            data={**dict(entry.data), **data_updates},
-            **({"unique_id": unique_id} if unique_id is not None else {}),
-            **({"title": title} if title is not None else {}),
-        )
-        if entry.disabled_by is None and (
-            (not changed and entry.state is ConfigEntryState.LOADED)
-            or (
-                not entry.update_listeners
-                and entry.state
-                in (
-                    ConfigEntryState.LOADED,
-                    ConfigEntryState.SETUP_ERROR,
-                    ConfigEntryState.SETUP_RETRY,
-                )
-            )
-        ):
-            self.hass.config_entries.async_schedule_reload(entry.entry_id)
-        return self.async_abort(reason=reason)
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -282,7 +262,7 @@ class LinkingTempConfigFlow(  # type: ignore[call-arg]
                 )
                 if existing is not None and existing.entry_id != entry.entry_id:
                     return self.async_abort(reason="already_configured")
-                return self._async_update_entry_and_abort(
+                return self.async_update_reload_and_abort(
                     entry,
                     reason="reconfigure_successful",
                     title=f"Linking The World Temp HA ({normalized[CONF_HOST]})",
@@ -320,7 +300,7 @@ class LinkingTempConfigFlow(  # type: ignore[call-arg]
             else:
                 await self.async_set_unique_id(entry.unique_id)
                 self._abort_if_unique_id_mismatch()
-                return self._async_update_entry_and_abort(
+                return self.async_update_reload_and_abort(
                     entry,
                     reason="reauth_successful",
                     data_updates={
@@ -344,7 +324,7 @@ class LinkingTempConfigFlow(  # type: ignore[call-arg]
         return LinkingOptionsFlow()
 
 
-class LinkingOptionsFlow(config_entries.OptionsFlow):
+class LinkingOptionsFlow(config_entries.OptionsFlowWithReload):
     """Edit runtime and safety settings."""
 
     async def async_step_init(

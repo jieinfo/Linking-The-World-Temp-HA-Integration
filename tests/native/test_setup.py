@@ -268,7 +268,7 @@ async def test_setup_stops_hub_when_platform_forward_fails(
     integration = importlib.import_module("custom_components.linking_the_world_temp_ha")
 
     class TrackingHub:
-        instance: "TrackingHub | None" = None
+        instance: TrackingHub | None = None
 
         def __init__(self, _hass, _entry, _health) -> None:
             self.started = False
@@ -306,7 +306,7 @@ async def test_setup_cancellation_stops_hub_before_propagating(
     forward_started = asyncio.Event()
 
     class TrackingHub:
-        instance: "TrackingHub | None" = None
+        instance: TrackingHub | None = None
 
         def __init__(self, _hass, _entry, _health) -> None:
             self.started = False
@@ -344,7 +344,7 @@ async def test_setup_stops_hub_when_runtime_assignment_fails(hass, monkeypatch):
     integration = importlib.import_module("custom_components.linking_the_world_temp_ha")
 
     class TrackingHub:
-        instance: "TrackingHub | None" = None
+        instance: TrackingHub | None = None
 
         def __init__(self, _hass, _entry, _health) -> None:
             self.stopped = False
