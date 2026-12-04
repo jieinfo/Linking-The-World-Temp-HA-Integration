@@ -1,5 +1,13 @@
 # Linking The World Temp HA changelog
 
+## 1.5.5 - Prevent startup unavailable flash before READY and protocol verification
+
+- 修复 HA 重启后早报房间面板仍会在启动数秒内短暂闪断为 `unavailable`、导致 HomeKit Bridge 漏掉湿度特征的问题：
+  - 此前在 `_send_initial_queries()`（约 1.35 秒）尚未完成或总控状态帧尚未确认（`hub.available=False`）前，率先上报的房间面板就会立刻从 `_startup_cached_macs` 中被移除，瞬间落入 `unavailable` 并剥离 `current_humidity`。
+  - 现在仅在 `hub.available` 已就绪且该面板已具备有效实时温湿度后，才通过 `_reconcile_startup_cache()` 平滑退出其启动缓存，消除整个启动连接、初始查询与总控确认阶段的 `unavailable` 闪断。
+- 修复启动阶段未认证瞬时重试时 `protocol_status` 未重置回 `waiting` 及启动后立即断线提前清空缓存的问题：未认证的瞬时启动重试在 90 秒有界宽限期内保持启动缓存，到期或认证拒绝/已认证会话断开后立即恢复 `unavailable` 语义。
+- 新增真实初始查询窗口早报面板零闪断回归测试。
+
 ## 1.5.4 - Keep per-panel startup humidity cache through HomeKit startup
 
 - 修复 HA 重启后部分房间温控面板在 Apple 家庭中缺少湿度显示的问题：此前总控状态帧一到达

@@ -255,34 +255,54 @@ class LinkingTempHub:
         if self._ha_started_at is None:
             self._ha_started_at = time.monotonic()
 
+    @callback
+    def _startup_cache_grace_anchor(self) -> float:
+        """Return the monotonic anchor for expiring remaining startup cache."""
+        assert self._ha_started_at is not None
+        return max(
+            self._ha_started_at,
+            self._protocol_verified_at
+            if self._protocol_verified_at is not None
+            else (self._session_started_at or self._ha_started_at),
+        )
+
     @property
     def startup_cache_active(self) -> bool:
         """Expose restored measurements until live reports arrive or startup grace ends."""
         if not self._startup_cache_window_open or not self._startup_cached_macs:
             return False
+        if self._reauth_required or self._stop.is_set():
+            return False
         if self._ha_started_at is None:
             return True
-        if self.protocol_status == "disconnected":
-            return False
-        return not self._has_attempted_connection or self.health.stage in {
-            ConnectionStage.CONNECTING,
-            ConnectionStage.HANDSHAKING,
-            ConnectionStage.AUTHENTICATING,
-            ConnectionStage.READY,
-        }
+        return (
+            time.monotonic() - self._startup_cache_grace_anchor()
+            < STARTUP_CACHE_GRACE_SECONDS
+        )
+
+    @callback
+    def _reconcile_startup_cache(self) -> None:
+        """Retire cached panels only once both the hub and each panel are live."""
+        if not self.available or not self._startup_cached_macs:
+            return
+        for mac_hex in tuple(self._startup_cached_macs):
+            thermostat = self.thermostats.get(mac_hex)
+            if (
+                thermostat is not None
+                and thermostat.available
+                and thermostat.current_temperature is not None
+                and thermostat.humidity is not None
+            ):
+                self._startup_cached_macs.discard(mac_hex)
+        if not self._startup_cached_macs:
+            self._startup_cache_window_open = False
 
     @callback
     def _expire_startup_cache_if_due(self, now: float) -> None:
         """Withdraw remaining startup cache once HA has started and grace expires."""
         if not self._startup_cache_window_open or self._ha_started_at is None:
             return
-        anchor = max(
-            self._ha_started_at,
-            self._protocol_verified_at
-            if self._protocol_verified_at is not None
-            else (self._session_started_at or self._ha_started_at),
-        )
-        if now - anchor < STARTUP_CACHE_GRACE_SECONDS:
+        if now - self._startup_cache_grace_anchor() < STARTUP_CACHE_GRACE_SECONDS:
             return
         self._startup_cache_window_open = False
         scopes = {f"thermostat_{mac_hex}" for mac_hex in self._startup_cached_macs}
@@ -608,6 +628,7 @@ class LinkingTempHub:
                     self.health.increment("reconnects")
                 self._has_attempted_connection = True
                 self._mark_stage(ConnectionStage.CONNECTING)
+                self.protocol_status = "waiting"
                 self.last_connection_error = "connecting"
                 self._notify()
                 client = AsyncMoorgenClient(
@@ -660,6 +681,7 @@ class LinkingTempHub:
                 await self._async_disconnect()
             if self._reauth_required:
                 return
+            self._expire_startup_cache_if_due(time.monotonic())
             try:
                 await asyncio.wait_for(self._stop.wait(), retry_delay)
             except asyncio.TimeoutError:
@@ -734,6 +756,7 @@ class LinkingTempHub:
             self._session_authenticated = True
             self.health.increment("login_successes")
         self._mark_stage(connection_stage)
+        self._reconcile_startup_cache()
         self._notify()
 
     async def _async_parser_event(
@@ -886,10 +909,12 @@ class LinkingTempHub:
         self._client = None
         was_authenticated = getattr(self, "_session_authenticated", False)
         was_verified = getattr(self, "protocol_verified", False)
-        ha_started = getattr(self, "_ha_started_at", None) is not None
+        reauth_required = getattr(self, "_reauth_required", False)
+        stop_event = getattr(self, "_stop", None)
+        is_stopping = stop_event is not None and stop_event.is_set()
         self._session_authenticated = False
         self._mark_stage(ConnectionStage.DISCONNECTED)
-        if was_authenticated or was_verified or ha_started:
+        if was_authenticated or was_verified or reauth_required or is_stopping:
             self._startup_cache_window_open = False
             if (cached := getattr(self, "_startup_cached_macs", None)) is not None:
                 cached.clear()
@@ -1460,9 +1485,6 @@ class LinkingTempHub:
             previous = self.thermostats.get(mac_hex)
             if previous is None:
                 scopes.add("discovery")
-            self._startup_cached_macs.discard(mac_hex)
-            if not self._startup_cached_macs:
-                self._startup_cache_window_open = False
             await self.async_note_panel_report(
                 mac_hex,
                 thermostat.room_id,
@@ -1504,6 +1526,7 @@ class LinkingTempHub:
             self.health.increment("ignored_statuses")
         if previous_command_status != self.last_command_status:
             scopes.add("diagnostics")
+        self._reconcile_startup_cache()
         if was_verified != self.protocol_verified:
             self._notify()
         elif scopes:

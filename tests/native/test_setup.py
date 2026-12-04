@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.core import CoreState
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -820,10 +821,138 @@ async def test_protocol_verification_preserves_cached_humidity_for_unreported_pa
     assert hass.states.get(slow_climate).state == "unavailable"
 
 
-async def test_pre_boot_transient_disconnect_preserves_startup_cache_until_ha_started(
+async def test_early_panel_report_during_initial_queries_never_flashes_unavailable(
+    hass, managed_integration, fake_controller, mock_config_entry
+):
+    """Panels reporting before READY/protocol_verified must never flash unavailable."""
+    first_runtime = managed_integration
+    panel_early = "ff00ffffffff01ff"
+    panel_slow = "ff00ffffffff02ff"
+    await fake_controller.async_send_status(_system_status(first_runtime.hub))
+    await fake_controller.async_send_status(
+        _thermostat_status(first_runtime.hub, panel_early)
+    )
+    await fake_controller.async_send_status(
+        tlv(0x0004, bytes.fromhex(panel_slow))
+        + tlv(0x0075, first_runtime.hub.tech_system_mac)
+        + tlv(0x0030, b"r0200")
+        + tlv(0x000A, bytes((44, 0xEE, 0x00, 55, 0)))
+        + tlv(0x000B, b"\x01")
+    )
+    await _wait_for(
+        lambda: panel_early in first_runtime.hub.thermostats
+        and panel_slow in first_runtime.hub.thermostats
+    )
+    await hass.async_block_till_done()
+
+    entity_registry = er.async_get(hass)
+    early_climate = entity_registry.async_get_entity_id(
+        "climate", DOMAIN, f"{mock_config_entry.entry_id}_thermostat_{panel_early}_climate"
+    )
+    slow_climate = entity_registry.async_get_entity_id(
+        "climate", DOMAIN, f"{mock_config_entry.entry_id}_thermostat_{panel_slow}_climate"
+    )
+    assert early_climate is not None and slow_climate is not None
+
+    assert await asyncio.wait_for(
+        hass.config_entries.async_unload(mock_config_entry.entry_id), timeout=1
+    )
+    fake_controller.handshake_complete.clear()
+
+    observed_states: dict[str, list[tuple[str, int | None]]] = {
+        early_climate: [],
+        slow_climate: [],
+    }
+
+    def record_state(event) -> None:
+        entity_id = event.data.get("entity_id")
+        new_state = event.data.get("new_state")
+        if entity_id in observed_states and new_state is not None:
+            observed_states[entity_id].append(
+                (new_state.state, new_state.attributes.get("current_humidity"))
+            )
+
+    unsub = hass.bus.async_listen(EVENT_STATE_CHANGED, record_state)
+    try:
+        assert await asyncio.wait_for(
+            hass.config_entries.async_setup(mock_config_entry.entry_id), timeout=3
+        )
+        reloaded = mock_config_entry.runtime_data
+        await fake_controller.async_wait_for_handshake()
+        assert reloaded.health.stage is not ConnectionStage.READY
+        assert not reloaded.hub.available
+
+        # Real MC7021 pushes room reports during _send_initial_queries() before READY
+        # and before total-system verification arrives.
+        await fake_controller.async_send_status(
+            _thermostat_status(reloaded.hub, panel_early)
+        )
+        await _wait_for(lambda: reloaded.hub.thermostats[panel_early].available)
+        await hass.async_block_till_done()
+
+        early_during_queries = hass.states.get(early_climate)
+        slow_during_queries = hass.states.get(slow_climate)
+        assert early_during_queries is not None and slow_during_queries is not None
+        assert early_during_queries.state != "unavailable"
+        assert early_during_queries.attributes["current_humidity"] == 58
+        assert slow_during_queries.state != "unavailable"
+        assert slow_during_queries.attributes["current_humidity"] == 55
+
+        # Once READY completes, total-system status may still not have arrived yet.
+        await _wait_for(
+            lambda: reloaded.health.stage is ConnectionStage.READY,
+            timeout=3,
+        )
+        await hass.async_block_till_done()
+        early_before_total = hass.states.get(early_climate)
+        assert early_before_total is not None
+        assert early_before_total.state != "unavailable"
+        assert early_before_total.attributes["current_humidity"] == 58
+
+        # Total-system verification completes live handoff for panel_early only.
+        await fake_controller.async_send_status(_system_status(reloaded.hub))
+        await _wait_for(lambda: reloaded.hub.available)
+        await hass.async_block_till_done()
+
+        early_live = hass.states.get(early_climate)
+        slow_cached = hass.states.get(slow_climate)
+        assert early_live is not None and slow_cached is not None
+        assert early_live.state == "auto"
+        assert early_live.attributes["current_humidity"] == 58
+        assert not early_live.attributes.get("assumed_state")
+        assert slow_cached.state == "off"
+        assert slow_cached.attributes["current_humidity"] == 55
+        assert slow_cached.attributes["assumed_state"] is True
+
+        # Slow panel reports last and retires startup cache cleanly.
+        await fake_controller.async_send_status(
+            tlv(0x0004, bytes.fromhex(panel_slow))
+            + tlv(0x0075, reloaded.hub.tech_system_mac)
+            + tlv(0x0030, b"r0200")
+            + tlv(0x000A, bytes((44, 0xEE, 0x00, 56, 0)))
+            + tlv(0x000B, b"\x01")
+        )
+        await _wait_for(lambda: reloaded.hub.thermostats[panel_slow].available)
+        await hass.async_block_till_done()
+        assert not reloaded.hub.startup_cache_active
+        slow_live = hass.states.get(slow_climate)
+        assert slow_live is not None
+        assert slow_live.state == "auto"
+        assert slow_live.attributes["current_humidity"] == 56
+        assert not slow_live.attributes.get("assumed_state")
+    finally:
+        unsub()
+
+    for entity_id, transitions in observed_states.items():
+        assert transitions, f"Expected state transitions for {entity_id}"
+        assert all(state != "unavailable" for state, _ in transitions), transitions
+        assert all(humidity is not None for _, humidity in transitions), transitions
+
+
+async def test_pre_boot_transient_disconnect_preserves_startup_cache_until_grace_or_auth(
     hass, mock_config_entry
 ):
-    """A transient unauthenticated boot retry before HA finishes starting keeps cache."""
+    """Unauthenticated boot retries keep cache until grace expires or auth fails."""
     hub = LinkingTempHub(hass, mock_config_entry, HealthTracker())
     mac_hex = "ff00ffffffff01ff"
     hub._startup_cached_macs.add(mac_hex)
@@ -831,9 +960,23 @@ async def test_pre_boot_transient_disconnect_preserves_startup_cache_until_ha_st
     hass.set_state(CoreState.starting)
     try:
         await hub._async_disconnect()
+        assert hub.protocol_status == "disconnected"
         assert hub.startup_cache_active is True
 
+        # Even right after HA started (while HomeKit may still be creating accessories),
+        # an unauthenticated retry keeps startup cache within the bounded grace window.
         hub._on_ha_started(hass)
+        await hub._async_disconnect()
+        assert hub.startup_cache_active is True
+
+        # Once the bounded grace window expires, startup cache retires.
+        hub._expire_startup_cache_if_due(time.monotonic() + 300.0)
+        assert hub.startup_cache_active is False
+
+        # Auth rejection withdraws startup cache immediately.
+        hub._startup_cache_window_open = True
+        hub._startup_cached_macs.add(mac_hex)
+        hub._reauth_required = True
         await hub._async_disconnect()
         assert hub.startup_cache_active is False
     finally:
