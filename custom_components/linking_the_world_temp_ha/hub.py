@@ -15,6 +15,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.start import async_at_started
 
 from .command_queue import (
     STATUS_POLL_INTERVAL,
@@ -83,6 +84,7 @@ _FLOW_SOURCE_REAUTH = "reauth"
 _FLOW_SOURCE_RECONFIGURE = "reconfigure"
 SESSION_IDLE_INTERVAL = 1.0
 SESSION_ACTIVE_INTERVAL = 0.25
+STARTUP_CACHE_GRACE_SECONDS = 90.0
 
 
 @dataclass
@@ -169,6 +171,9 @@ class LinkingTempHub:
         self._has_attempted_connection = False
         self._startup_cache_window_open = True
         self._startup_cached_macs: set[str] = set()
+        self._ha_started_at: float | None = None
+        self._protocol_verified_at: float | None = None
+        self._unsub_ha_started: Callable[[], None] | None = None
         self._session_authenticated = False
         self._reauth_required = False
         self._reauth_watcher: asyncio.Task[None] | None = None
@@ -183,6 +188,7 @@ class LinkingTempHub:
         """Restore known panels and start the supervised TCP session."""
         await self._async_restore_panels()
         await self.panel_registry.async_pause_monitoring(datetime.now(UTC))
+        self._unsub_ha_started = async_at_started(self.hass, self._on_ha_started)
         self._runner = self.entry.async_create_background_task(
             self.hass,
             self._async_run(),
@@ -192,6 +198,10 @@ class LinkingTempHub:
     async def async_stop(self) -> None:
         """Stop the session and mark all state unavailable."""
         self._stop.set()
+        unsub_started = self._unsub_ha_started
+        self._unsub_ha_started = None
+        if unsub_started is not None:
+            unsub_started()
         watcher = self._reauth_watcher
         self._reauth_watcher = None
         if watcher is not None and watcher is not asyncio.current_task():
@@ -239,14 +249,20 @@ class LinkingTempHub:
             and self.protocol_verified
         )
 
+    @callback
+    def _on_ha_started(self, _hass: HomeAssistant) -> None:
+        """Mark when Home Assistant finished starting and HomeKit can read states."""
+        if self._ha_started_at is None:
+            self._ha_started_at = time.monotonic()
+
     @property
     def startup_cache_active(self) -> bool:
-        """Expose restored measurements only until the first session outcome."""
-        if (
-            not self._startup_cache_window_open
-            or self.protocol_verified
-            or self.protocol_status == "disconnected"
-        ):
+        """Expose restored measurements until live reports arrive or startup grace ends."""
+        if not self._startup_cache_window_open or not self._startup_cached_macs:
+            return False
+        if self._ha_started_at is None:
+            return True
+        if self.protocol_status == "disconnected":
             return False
         return not self._has_attempted_connection or self.health.stage in {
             ConnectionStage.CONNECTING,
@@ -254,6 +270,25 @@ class LinkingTempHub:
             ConnectionStage.AUTHENTICATING,
             ConnectionStage.READY,
         }
+
+    @callback
+    def _expire_startup_cache_if_due(self, now: float) -> None:
+        """Withdraw remaining startup cache once HA has started and grace expires."""
+        if not self._startup_cache_window_open or self._ha_started_at is None:
+            return
+        anchor = max(
+            self._ha_started_at,
+            self._protocol_verified_at
+            if self._protocol_verified_at is not None
+            else (self._session_started_at or self._ha_started_at),
+        )
+        if now - anchor < STARTUP_CACHE_GRACE_SECONDS:
+            return
+        self._startup_cache_window_open = False
+        scopes = {f"thermostat_{mac_hex}" for mac_hex in self._startup_cached_macs}
+        self._startup_cached_macs.clear()
+        if scopes:
+            self._notify(*scopes)
 
     def has_startup_cached_measurements(self, mac_hex: str) -> bool:
         """Return whether this panel had measurements before this HA run."""
@@ -790,6 +825,7 @@ class LinkingTempHub:
                 heartbeat_at = now + 15
             if now >= availability_at:
                 await self._async_refresh_thermostat_availability(now)
+                self._expire_startup_cache_if_due(now)
                 availability_at = now + 15
             try:
                 await asyncio.wait_for(
@@ -849,9 +885,14 @@ class LinkingTempHub:
         client = self._client
         self._client = None
         was_authenticated = getattr(self, "_session_authenticated", False)
+        was_verified = getattr(self, "protocol_verified", False)
+        ha_started = getattr(self, "_ha_started_at", None) is not None
         self._session_authenticated = False
         self._mark_stage(ConnectionStage.DISCONNECTED)
-        self._startup_cache_window_open = False
+        if was_authenticated or was_verified or ha_started:
+            self._startup_cache_window_open = False
+            if (cached := getattr(self, "_startup_cached_macs", None)) is not None:
+                cached.clear()
         self.protocol_verified = False
         self.protocol_status = "disconnected"
         self._last_valid_status_at = None
@@ -1368,6 +1409,8 @@ class LinkingTempHub:
         if total:
             self._last_system_status_at = now_monotonic
             self._system_status_query_at = None
+            if self._protocol_verified_at is None:
+                self._protocol_verified_at = now_monotonic
             self.protocol_verified = True
             self.protocol_status = "verified"
             for name, value in total.items():
@@ -1417,6 +1460,9 @@ class LinkingTempHub:
             previous = self.thermostats.get(mac_hex)
             if previous is None:
                 scopes.add("discovery")
+            self._startup_cached_macs.discard(mac_hex)
+            if not self._startup_cached_macs:
+                self._startup_cache_window_open = False
             await self.async_note_panel_report(
                 mac_hex,
                 thermostat.room_id,

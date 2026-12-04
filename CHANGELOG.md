@@ -1,5 +1,17 @@
 # Linking The World Temp HA changelog
 
+## 1.5.4 - Keep per-panel startup humidity cache through HomeKit startup
+
+- 修复 HA 重启后部分房间温控面板在 Apple 家庭中缺少湿度显示的问题：此前总控状态帧一到达
+  （`protocol_verified=True`）就会立即对全屋关闭启动缓存，导致在 `EVENT_HOMEASSISTANT_STARTED`
+  （HomeKit Bridge 创建配件）时仍未推来本轮首帧上报的面板被置为 `unavailable`、剥离
+  `current_humidity`，HomeKit 因此永久漏掉该面板的湿度特征。
+- 改为按面板独立维护启动缓存：单个面板收到自己的实时上报后立即切换为实时状态；尚未上报的面板
+  在 HA 启动完成并经过有界宽限期（90 秒）前继续保留缓存温湿度与 `assumed_state=True`，宽限
+  到期或有效会话断开后恢复正常 `unavailable` 语义。
+- HA 启动完成前的未认证瞬时重连不再提前永久关闭启动缓存窗口。
+- 新增多面板错峰上报与启动前瞬时重连回归测试。
+
 ## 1.5.3 - Session safety, entity stability, and diagnostics polish
 
 - 登录完成（`ready`）后不再将 `kind 1/2` 帧写入已无消费者的 `_inbox`，避免长期运行潜在内存增长。
