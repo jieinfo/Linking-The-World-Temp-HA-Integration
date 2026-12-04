@@ -17,6 +17,7 @@ from .hub import LinkingTempHub
 
 class ControllerConnectionSensor(LinkingTempEntity, BinarySensorEntity):
     _attr_translation_key = "controller_connection"
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def __init__(self, hub: LinkingTempHub) -> None:

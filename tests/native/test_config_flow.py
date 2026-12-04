@@ -7,6 +7,7 @@ from time import monotonic
 
 import pytest
 import voluptuous as vol
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.helpers import config_validation as cv
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -528,3 +529,90 @@ async def test_reconfigure_and_reauth_keep_unknown_validation_failures_in_the_fo
         reauth["flow_id"], user_input={"username": "admin", "password": "bad"}
     )
     assert result["errors"] == {"base": "unknown"}
+
+
+@pytest.mark.parametrize(
+    "state", [ConfigEntryState.SETUP_ERROR, ConfigEntryState.SETUP_RETRY]
+)
+async def test_reauth_schedules_reload_for_failed_unloaded_entry(
+    hass, mock_config_entry, monkeypatch, state
+) -> None:
+    """Reauth must reload an entry whose setup failed before registering listeners."""
+    import custom_components.linking_the_world_temp_ha.config_flow as config_flow
+
+    mock_config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        mock_config_entry,
+        unique_id=f"{mock_config_entry.data['host']}:{mock_config_entry.data['port']}",
+    )
+    mock_config_entry.mock_state(hass, state)
+    reloaded: list[str] = []
+
+    monkeypatch.setattr(
+        hass.config_entries, "async_schedule_reload", reloaded.append
+    )
+
+    async def validate(_data) -> None:
+        return None
+
+    monkeypatch.setattr(config_flow, "_async_validate_connection", validate)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "reauth", "entry_id": mock_config_entry.entry_id},
+        data=dict(mock_config_entry.data),
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        user_input={"username": "new-admin", "password": "new-secret"},
+    )
+
+    assert result["type"] == "abort"
+    assert result["reason"] == "reauth_successful"
+    assert reloaded == [mock_config_entry.entry_id]
+
+
+async def test_reauth_schedules_reload_when_loaded_entry_credentials_are_unchanged(
+    hass, mock_config_entry, monkeypatch
+) -> None:
+    """Reauth still reloads a paused loaded entry if credentials were fixed on MC7021."""
+    import custom_components.linking_the_world_temp_ha.config_flow as config_flow
+
+    mock_config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        mock_config_entry,
+        unique_id=f"{mock_config_entry.data['host']}:{mock_config_entry.data['port']}",
+    )
+    mock_config_entry.mock_state(hass, ConfigEntryState.LOADED)
+    listener_calls: list[object] = []
+
+    async def listener(_hass, entry) -> None:
+        listener_calls.append(entry)
+
+    mock_config_entry.add_update_listener(listener)
+    reloaded: list[str] = []
+    monkeypatch.setattr(
+        hass.config_entries, "async_schedule_reload", reloaded.append
+    )
+
+    async def validate(_data) -> None:
+        return None
+
+    monkeypatch.setattr(config_flow, "_async_validate_connection", validate)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "reauth", "entry_id": mock_config_entry.entry_id},
+        data=dict(mock_config_entry.data),
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        user_input={
+            "username": mock_config_entry.data["username"],
+            "password": mock_config_entry.data["password"],
+        },
+    )
+
+    assert result["type"] == "abort"
+    assert result["reason"] == "reauth_successful"
+    assert listener_calls == []
+    assert reloaded == [mock_config_entry.entry_id]
+    mock_config_entry.mock_state(hass, ConfigEntryState.NOT_LOADED)

@@ -159,9 +159,22 @@
       },
       "protocol_status": {
         "name": "Protocol status",
-        "state": {"waiting": "Waiting for verification", "verified": "Verified", "unknown": "Unknown"}
+        "state": {
+          "waiting": "Waiting for verification",
+          "verified": "Verified",
+          "disconnected": "Disconnected",
+          "unknown": "Unknown"
+        }
       },
-      "control_permission": {"name": "Control permission"},
+      "control_permission": {
+        "name": "Control permission",
+        "state": {
+          "read_only": "Read-only",
+          "disconnected": "Disconnected",
+          "waiting_for_protocol": "Waiting for protocol verification",
+          "ready": "Ready"
+        }
+      },
       "last_command": {
         "name": "Last command state",
         "state": {

@@ -159,9 +159,22 @@
       },
       "protocol_status": {
         "name": "协议验证状态",
-        "state": {"waiting": "等待验证", "verified": "已验证", "unknown": "未知"}
+        "state": {
+          "waiting": "等待验证",
+          "verified": "已验证",
+          "disconnected": "未连接",
+          "unknown": "未知"
+        }
       },
-      "control_permission": {"name": "控制权限"},
+      "control_permission": {
+        "name": "控制权限",
+        "state": {
+          "read_only": "只读模式",
+          "disconnected": "未连接",
+          "waiting_for_protocol": "等待协议验证",
+          "ready": "已就绪"
+        }
+      },
       "last_command": {
         "name": "最近控制命令状态",
         "state": {

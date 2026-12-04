@@ -30,16 +30,36 @@ class RoomThermostat(LinkingThermostatEntity, ClimateEntity):
         super().__init__(hub, mac_hex, "climate")
 
     @property
-    def name(self) -> str:
-        return "温控"
+    def available(self) -> bool:
+        if super().available:
+            return True
+        thermostat = self.hub.thermostats.get(self.mac_hex)
+        return bool(
+            self.hub.startup_cache_active
+            and self.hub.has_startup_cached_measurements(self.mac_hex)
+            and thermostat
+            and thermostat.current_temperature is not None
+            and thermostat.humidity is not None
+        )
+
+    @property
+    def assumed_state(self) -> bool:
+        """Mark startup values as cached until the controller confirms them."""
+        return bool(
+            self.hub.startup_cache_active
+            and not self.hub.available
+            and self.hub.has_startup_cached_measurements(self.mac_hex)
+        )
 
     @property
     def native_current_temperature(self) -> float | None:
-        return self.hub.thermostats[self.mac_hex].current_temperature
+        thermostat = self.hub.thermostats.get(self.mac_hex)
+        return thermostat.current_temperature if thermostat is not None else None
 
     @property
     def native_target_temperature(self) -> float | None:
-        return self.hub.thermostats[self.mac_hex].target_temperature
+        thermostat = self.hub.thermostats.get(self.mac_hex)
+        return thermostat.target_temperature if thermostat is not None else None
 
     # HA 2026.9/2026.10 still read the old API. Do not define these aliases on
     # newer HA, whose class-registration hook flags them as deprecated.
@@ -63,7 +83,8 @@ class RoomThermostat(LinkingThermostatEntity, ClimateEntity):
 
     @property
     def current_humidity(self) -> int | None:
-        return self.hub.thermostats[self.mac_hex].humidity
+        thermostat = self.hub.thermostats.get(self.mac_hex)
+        return thermostat.humidity if thermostat is not None else None
 
     @property
     def hvac_modes(self) -> list[HVACMode]:
@@ -72,8 +93,8 @@ class RoomThermostat(LinkingThermostatEntity, ClimateEntity):
 
     @property
     def hvac_mode(self) -> HVACMode:
-        thermostat = self.hub.thermostats[self.mac_hex]
-        if thermostat.power != "ON":
+        thermostat = self.hub.thermostats.get(self.mac_hex)
+        if thermostat is None or thermostat.power != "ON":
             return HVACMode.OFF
         return HVACMode.AUTO
 

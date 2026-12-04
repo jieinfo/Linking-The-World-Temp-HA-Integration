@@ -24,7 +24,7 @@ _COMMAND_STATES = frozenset(
         "failed",
     }
 )
-_PROTOCOL_STATUSES = frozenset({"waiting", "verified"})
+_PROTOCOL_STATUSES = frozenset({"waiting", "verified", "disconnected"})
 
 
 def build_anonymous_panel_map(records: Mapping[str, PanelRecord]) -> dict[str, str]:

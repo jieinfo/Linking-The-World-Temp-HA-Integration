@@ -56,24 +56,7 @@ class LinkingThermostatEntity(LinkingTempEntity):
     @property
     def available(self) -> bool:
         thermostat = self.hub.thermostats.get(self.mac_hex)
-        if self.hub.available and thermostat and thermostat.available:
-            return True
-        return bool(
-            self.hub.startup_cache_active
-            and self.hub.has_startup_cached_measurements(self.mac_hex)
-            and thermostat
-            and thermostat.current_temperature is not None
-            and thermostat.humidity is not None
-        )
-
-    @property
-    def assumed_state(self) -> bool:
-        """Mark startup values as cached until the controller confirms them."""
-        return bool(
-            self.hub.startup_cache_active
-            and not self.hub.available
-            and self.hub.has_startup_cached_measurements(self.mac_hex)
-        )
+        return bool(self.hub.available and thermostat and thermostat.available)
 
     @property
     def update_scopes(self) -> frozenset[str]:
@@ -81,14 +64,19 @@ class LinkingThermostatEntity(LinkingTempEntity):
 
     @property
     def device_info(self) -> DeviceInfo:
-        thermostat = self.hub.thermostats[self.mac_hex]
+        thermostat = self.hub.thermostats.get(self.mac_hex)
         if self.hub.controller_device_id is None:
             raise RuntimeError("Controller device was not registered before its panels")
+        name = (
+            self.hub.thermostat_name(thermostat)
+            if thermostat is not None
+            else f"{self.mac_hex} 温控面板"
+        )
         return DeviceInfo(
             identifiers={(DOMAIN, f"{self.hub.entry.entry_id}_{self.mac_hex}")},
             manufacturer="Moorgen",
             model="六恒房间温控面板",
-            name=self.hub.thermostat_name(thermostat),
+            name=name,
             via_device_id=self.hub.controller_device_id,
         )
 
@@ -104,6 +92,9 @@ class LinkingThermostatEntity(LinkingTempEntity):
     @callback
     def _update_device_name(self) -> None:
         """Apply a room name that may arrive after the entity was registered."""
+        thermostat = self.hub.thermostats.get(self.mac_hex)
+        if thermostat is None:
+            return
         registry = dr.async_get(self.hass)
         try:
             device_id = dr.async_get_device_id_by_identifier(
@@ -116,6 +107,6 @@ class LinkingThermostatEntity(LinkingTempEntity):
         device = registry.async_get(device_id)
         if device is None:
             return
-        name = self.hub.thermostat_name(self.hub.thermostats[self.mac_hex])
+        name = self.hub.thermostat_name(thermostat)
         if device.name != name:
             registry.async_update_device(device.id, name=name)

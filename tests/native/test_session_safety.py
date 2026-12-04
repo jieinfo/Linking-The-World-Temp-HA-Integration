@@ -1,10 +1,12 @@
 """Bounded transport and independently monitored total-status regressions."""
 
 import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.linking_the_world_temp_ha import hub as hub_module
 from custom_components.linking_the_world_temp_ha import protocol
@@ -262,3 +264,158 @@ async def test_connected_without_reports_has_no_fabricated_status_age(setup_inte
     freshness = setup_integration.hub.status_freshness()
     assert freshness["any_status_age_seconds"] is None
     assert freshness["system_status_age_seconds"] is None
+
+
+def _ready_hub_with_panel(hass, mock_config_entry, mac_hex: str = "ff00ffffffff01ff"):
+    hub = LinkingTempHub(hass, mock_config_entry, HealthTracker())
+    hub.allow_control = True
+    hub.connected = True
+    hub.protocol_verified = True
+    hub.health.mark_stage(ConnectionStage.READY)
+    hub.command_min_interval = 0.0
+    hub.command_confirmation_timeout = 1.0
+    hub.thermostats[mac_hex] = protocol.ThermostatState(
+        mac=bytes.fromhex(mac_hex),
+        room_id="r0100",
+        target_temperature=21,
+        current_temperature=24.0,
+        humidity=55,
+        power="ON",
+        available=True,
+    )
+    return hub
+
+
+async def test_disconnect_during_command_min_interval_raises_ha_error_not_attribute_error(
+    hass, mock_config_entry, monkeypatch
+):
+    """A disconnect while pacing a command must not call None.send_command."""
+    hub = _ready_hub_with_panel(hass, mock_config_entry)
+    hub.command_min_interval = 0.5
+    hub._last_command_at = time.monotonic()
+    client = Mock()
+    client.send_command = AsyncMock()
+    client.close = AsyncMock()
+    hub._client = client
+
+    sleep_entered = asyncio.Event()
+    release_sleep = asyncio.Event()
+
+    async def controlled_sleep(_delay: float) -> None:
+        sleep_entered.set()
+        await release_sleep.wait()
+
+    monkeypatch.setattr(hub_module.asyncio, "sleep", controlled_sleep)
+    task = asyncio.create_task(
+        hub.async_set_thermostat_temperature("ff00ffffffff01ff", 23)
+    )
+    await asyncio.wait_for(sleep_entered.wait(), timeout=0.5)
+    await hub._async_disconnect()
+    release_sleep.set()
+
+    with pytest.raises(HomeAssistantError, match="主机尚未连接或协议状态尚未验证"):
+        await task
+    client.send_command.assert_not_awaited()
+    assert not hub._pending
+    assert [item["result"] for item in hub.health.command_history({})] == [
+        "disconnected"
+    ]
+
+
+async def test_stalled_send_command_does_not_block_concurrent_coalescing(
+    hass, mock_config_entry
+):
+    """A slow socket write must not block another command from coalescing into the queue."""
+    hub = _ready_hub_with_panel(hass, mock_config_entry)
+    mac_hex = "ff00ffffffff01ff"
+    send_entered = asyncio.Event()
+    release_send = asyncio.Event()
+
+    class _SlowClient:
+        async def send_command(self, *_args, **_kwargs) -> None:
+            send_entered.set()
+            await release_send.wait()
+
+    hub._client = _SlowClient()  # type: ignore[assignment]
+    first = asyncio.create_task(hub.async_set_thermostat_temperature(mac_hex, 22))
+    try:
+        await asyncio.wait_for(send_entered.wait(), timeout=0.5)
+
+        await asyncio.wait_for(
+            hub.async_set_thermostat_temperature(mac_hex, 24), timeout=0.2
+        )
+        assert hub._queued[f"thermostat_{mac_hex}"][0].expected == {
+            "target_temperature": "24"
+        }
+    finally:
+        release_send.set()
+        await asyncio.wait_for(first, timeout=0.5)
+
+
+async def test_disconnect_during_inflight_send_preserves_disconnected_trace(
+    hass, mock_config_entry
+):
+    """A failed write after disconnect must not overwrite the disconnected trace result."""
+    hub = _ready_hub_with_panel(hass, mock_config_entry)
+    mac_hex = "ff00ffffffff01ff"
+    send_entered = asyncio.Event()
+    release_send = asyncio.Event()
+
+    class _FailingAfterDisconnectClient:
+        async def send_command(self, *_args, **_kwargs) -> None:
+            send_entered.set()
+            await release_send.wait()
+            raise ConnectionError("socket closed")
+
+        async def close(self) -> None:
+            return None
+
+    hub._client = _FailingAfterDisconnectClient()  # type: ignore[assignment]
+    first = asyncio.create_task(hub.async_set_thermostat_temperature(mac_hex, 22))
+    await asyncio.wait_for(send_entered.wait(), timeout=0.5)
+
+    await hub._async_disconnect()
+    release_send.set()
+    with pytest.raises(ConnectionError, match="socket closed"):
+        await first
+
+    assert not hub._pending
+    assert [item["result"] for item in hub.health.command_history({})] == [
+        "disconnected"
+    ]
+
+
+async def test_pending_command_waiting_for_pacing_does_not_poll_or_expire_before_send(
+    hass, mock_config_entry, monkeypatch
+):
+    """A reserved command waiting on command_min_interval must not time out before wire send."""
+    hub = _ready_hub_with_panel(hass, mock_config_entry)
+    hub.command_min_interval = 0.5
+    hub._last_command_at = time.monotonic()
+    client = Mock()
+    client.send_command = AsyncMock()
+    client.request_status = AsyncMock()
+    hub._client = client
+
+    sleep_entered = asyncio.Event()
+    release_sleep = asyncio.Event()
+
+    async def controlled_sleep(_delay: float) -> None:
+        sleep_entered.set()
+        await release_sleep.wait()
+
+    monkeypatch.setattr(hub_module.asyncio, "sleep", controlled_sleep)
+    task = asyncio.create_task(
+        hub.async_set_thermostat_temperature("ff00ffffffff01ff", 23)
+    )
+    try:
+        await asyncio.wait_for(sleep_entered.wait(), timeout=0.5)
+        future_now = time.monotonic() + 100.0
+        await hub._async_poll_pending_status(future_now)
+        await hub._async_expire_pending(future_now)
+        client.request_status.assert_not_awaited()
+        assert "thermostat_ff00ffffffff01ff" in hub._pending
+    finally:
+        release_sleep.set()
+        await asyncio.wait_for(task, timeout=0.5)
+    client.send_command.assert_awaited_once()

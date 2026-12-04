@@ -1,6 +1,6 @@
 # Linking The World Temp HA 故障排查
 
-本文适用于 HACS 集成 **Linking The World Temp HA 1.5.2**，最低支持
+本文适用于 HACS 集成 **Linking The World Temp HA 1.5.3**，最低支持
 Home Assistant `2026.9.0`。
 
 ## 开始前
@@ -157,7 +157,7 @@ TCP 写入等待超过 8 秒会终止异常连接并重连；关闭清理超过 
 
 ### 异常协议帧摘要
 
-出现 `Discarded malformed YAS HCP payload` 后，下载诊断并查看
+出现 `MC7021 parser anomaly did not recover normally` 后，下载诊断并查看
 `runtime.parser_anomalies`。这里最多保留最近 8 条结构摘要：
 
 - `outer_length_declared` 与 `payload_bytes_consumed`：外层声明的长度和解析器按该声明取出的

@@ -9,7 +9,7 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigFlowResult
+from homeassistant.config_entries import ConfigEntryState, ConfigFlowResult
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
@@ -192,13 +192,26 @@ class LinkingTempConfigFlow(  # type: ignore[call-arg]
         unique_id: str | None = None,
         title: str | None = None,
     ) -> ConfigFlowResult:
-        """Update once and let the entry update listener schedule its reload."""
-        self.hass.config_entries.async_update_entry(
+        """Update once and ensure the entry reloads without duplicate listeners."""
+        changed = self.hass.config_entries.async_update_entry(
             entry,
             data={**dict(entry.data), **data_updates},
             **({"unique_id": unique_id} if unique_id is not None else {}),
             **({"title": title} if title is not None else {}),
         )
+        if entry.disabled_by is None and (
+            (not changed and entry.state is ConfigEntryState.LOADED)
+            or (
+                not entry.update_listeners
+                and entry.state
+                in (
+                    ConfigEntryState.LOADED,
+                    ConfigEntryState.SETUP_ERROR,
+                    ConfigEntryState.SETUP_RETRY,
+                )
+            )
+        ):
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
         return self.async_abort(reason=reason)
 
     async def async_step_user(

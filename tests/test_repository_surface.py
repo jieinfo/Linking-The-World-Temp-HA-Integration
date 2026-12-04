@@ -258,3 +258,54 @@ class RepositorySurfaceTests(unittest.TestCase):
             strings["entity"]["switch"]["energy_control"]["name"],
             "节能控制",
         )
+
+    def test_translation_files_have_identical_key_structure(self) -> None:
+        """strings.json and every translation file must stay in exact key parity."""
+        component = ROOT / "custom_components/linking_the_world_temp_ha"
+
+        def key_paths(obj: object, prefix: str = "") -> set[str]:
+            if not isinstance(obj, dict):
+                return set()
+            paths: set[str] = set()
+            for key, value in obj.items():
+                path = f"{prefix}.{key}" if prefix else str(key)
+                paths.add(path)
+                paths.update(key_paths(value, path))
+            return paths
+
+        documents = {
+            name: json.loads((component / name).read_text(encoding="utf-8"))
+            for name in (
+                "strings.json",
+                "translations/en.json",
+                "translations/zh-Hans.json",
+            )
+        }
+        baseline = key_paths(documents["strings.json"])
+        for name, document in documents.items():
+            with self.subTest(file=name):
+                self.assertEqual(key_paths(document), baseline)
+                self.assertIn(
+                    "panel_no_longer_stale",
+                    document["issues"]["stale_panel"]["fix_flow"]["abort"],
+                )
+                self.assertIn(
+                    "disconnected",
+                    document["entity"]["sensor"]["protocol_status"]["state"],
+                )
+                self.assertEqual(
+                    set(document["entity"]["sensor"]["control_permission"]["state"]),
+                    {"read_only", "disconnected", "waiting_for_protocol", "ready"},
+                )
+
+    def test_documentation_matches_current_runtime_behavior(self) -> None:
+        """README and troubleshooting docs must not advertise removed behaviors."""
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        troubleshooting = (ROOT / "docs/TROUBLESHOOTING.md").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertNotIn("仍会同步刷新所有房间温控器", readme)
+        self.assertNotIn("会额外重发一次房间 Climate", readme)
+        self.assertNotIn("Discarded malformed YAS HCP payload", troubleshooting)
+        self.assertIn("MC7021 parser anomaly did not recover normally", troubleshooting)
