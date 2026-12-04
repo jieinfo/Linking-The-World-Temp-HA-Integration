@@ -448,6 +448,34 @@ class ClientEdgeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(protocol.IncompatibleProtocol):
             await client._wait_for(1, 3, 0.1)
 
+    async def test_post_login_handshake_and_login_frames_do_not_fill_inbox(
+        self,
+    ) -> None:
+        """Once ready, kind 1/2 frames must not accumulate in the unconsumed inbox."""
+        client = protocol.AsyncMoorgenClient("127.0.0.1", 9000, "admin", "secret")
+        received: list[protocol.YasHcpFrame] = []
+        client.on_frame = received.append
+        client._ready = True
+
+        chunks = [
+            protocol.YasHcpFrame(1, 3, 1, b"").encode()
+            + protocol.YasHcpFrame(2, 6, 2, b"").encode(),
+            b"",
+        ]
+
+        class _FakeReader:
+            async def read(self, _n: int) -> bytes:
+                return chunks.pop(0) if chunks else b""
+
+        client._reader = _FakeReader()  # type: ignore[assignment]
+        await client._read_loop(client._inbox)
+
+        self.assertEqual([(f.kind, f.opcode) for f in received], [(1, 3), (2, 6)])
+        queued: list[object] = []
+        while not client._inbox.empty():
+            queued.append(client._inbox.get_nowait())
+        self.assertEqual(queued, [None])
+
 
 class OfficialPanelCaptureRegressionTests(unittest.TestCase):
     def test_sanitized_official_frames_keep_their_control_semantics(self) -> None:

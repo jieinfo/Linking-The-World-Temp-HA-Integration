@@ -25,6 +25,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .diagnostics import _command_state, _protocol_status
 from .entity import LinkingTempEntity, LinkingThermostatEntity
 from .hub import LinkingTempHub
+from .runtime import ConnectionStage, FailureKind
 
 
 def _fault_code_state(code: int | None) -> int | str | None:
@@ -39,6 +40,8 @@ class DiagnosticDescription:
     key: str
     translation_key: str
     value_fn: Callable[[LinkingTempHub], Any]
+    device_class: SensorDeviceClass | None = None
+    options: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -57,21 +60,49 @@ class SystemStatusDescription:
 
 DIAGNOSTICS = (
     DiagnosticDescription(
-        "connection_stage", "connection_stage", lambda hub: hub.health.stage.value
+        "connection_stage",
+        "connection_stage",
+        lambda hub: hub.health.stage.value,
+        SensorDeviceClass.ENUM,
+        tuple(stage.value for stage in ConnectionStage),
     ),
     DiagnosticDescription(
         "connection_error",
         "connection_error",
         lambda hub: hub.health.failure_kind.value,
+        SensorDeviceClass.ENUM,
+        tuple(kind.value for kind in FailureKind),
     ),
     DiagnosticDescription(
-        "protocol_status", "protocol_status", lambda hub: _protocol_status(hub.protocol_status)
+        "protocol_status",
+        "protocol_status",
+        lambda hub: _protocol_status(hub.protocol_status),
+        SensorDeviceClass.ENUM,
+        ("waiting", "verified", "disconnected", "unknown"),
     ),
     DiagnosticDescription(
-        "control_permission", "control_permission", lambda hub: hub.control_permission
+        "control_permission",
+        "control_permission",
+        lambda hub: hub.control_permission,
+        SensorDeviceClass.ENUM,
+        ("read_only", "disconnected", "waiting_for_protocol", "ready"),
     ),
     DiagnosticDescription(
-        "last_command", "last_command", lambda hub: _command_state(hub.last_command_status)
+        "last_command",
+        "last_command",
+        lambda hub: _command_state(hub.last_command_status),
+        SensorDeviceClass.ENUM,
+        (
+            "idle",
+            "waiting",
+            "queued",
+            "confirmed",
+            "retrying",
+            "timeout",
+            "timeout_continuing",
+            "failed",
+            "unknown",
+        ),
     ),
     DiagnosticDescription(
         "panel_count", "panel_count", lambda hub: len(hub.thermostats)
@@ -135,6 +166,9 @@ class DiagnosticSensor(LinkingTempEntity, SensorEntity):
         super().__init__(hub, description.key)
         self.description = description
         self._attr_translation_key = description.translation_key
+        self._attr_device_class = description.device_class
+        if description.options is not None:
+            self._attr_options = list(description.options)
 
     @property
     def native_value(self) -> Any:

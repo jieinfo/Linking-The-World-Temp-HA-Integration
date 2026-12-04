@@ -1,5 +1,19 @@
 # Linking The World Temp HA changelog
 
+## 1.5.3 - Session safety, entity stability, and diagnostics polish
+
+- 登录完成（`ready`）后不再将 `kind 1/2` 帧写入已无消费者的 `_inbox`，避免长期运行潜在内存增长。
+- 拆分命令队列锁与发送节流锁：慢速写入或间隔等待不再阻塞并发命令合并，并在断线竞态时抛出受控
+  `HomeAssistantError` 且保留 `"disconnected"` 命令轨迹。
+- 保护过期面板删除至重载完成期间的实体属性与设备名访问，消除短暂的 `KeyError` 窗口。
+- 将 v1.5.2 启动缓存逻辑收窄至房间 Climate，避免自动化滤波温湿度传感器在启动窗口内短暂显示
+  `unknown`。
+- 修复处于 `SETUP_ERROR`/`SETUP_RETRY` 状态或凭据在主机侧恢复后未变更时的重认证/重配置自动重载，
+  同时避免已加载条目发生双重重载。
+- 移除 `RoomThermostat.name` 硬编码覆盖以恢复多语言实体名翻译；补齐 `strings.json` 与中英文翻译
+  键一致性、`protocol_status` 的 `disconnected` 状态及 `control_permission` 状态译文；为连接与枚举
+  诊断实体补充标准 `device_class` 和 `options`；同步修正 README 和故障排查文档中的过时说明。
+
 ## 1.5.2 - Restore room humidity after HA restart
 
 - 持久化每个房间面板最后一次有效温度和湿度，兼容旧版面板注册表数据。

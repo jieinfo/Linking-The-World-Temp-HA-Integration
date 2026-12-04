@@ -157,6 +157,7 @@ class LinkingTempHub:
         self._runner: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._command_lock = asyncio.Lock()
+        self._send_pace_lock = asyncio.Lock()
         self._mode_transition_lock = asyncio.Lock()
         # Panel reports and Repair-driven deletion share this lock. A report
         # either invalidates an open Repair before its confirmation is checked,
@@ -861,8 +862,6 @@ class LinkingTempHub:
         self._last_status_query_completed_at = None
         if was_authenticated:
             self.health.increment("disconnects")
-        if panel_registry := getattr(self, "panel_registry", None):
-            await panel_registry.async_pause_monitoring(datetime.now(UTC))
         for thermostat in self.thermostats.values():
             thermostat.available = False
         self.filtered.clear()
@@ -874,9 +873,15 @@ class LinkingTempHub:
         self._pending.clear()
         self._queued.clear()
         self._record_command_queue_depth()
-        if client is not None:
-            await client.close()
-        self._notify()
+        try:
+            if panel_registry := getattr(self, "panel_registry", None):
+                await panel_registry.async_pause_monitoring(datetime.now(UTC))
+        finally:
+            try:
+                if client is not None:
+                    await client.close()
+            finally:
+                self._notify()
 
     async def _async_send_tracked(
         self,
@@ -891,7 +896,7 @@ class LinkingTempHub:
         send_guard: Callable[[], str | None] | None = None,
     ) -> None:
         async with self._command_lock:
-            await self._async_send_tracked_locked(
+            prepared = self._prepare_tracked_command_locked(
                 target,
                 label,
                 expected,
@@ -901,8 +906,12 @@ class LinkingTempHub:
                 coalesce=coalesce,
                 send_guard=send_guard,
             )
+        if prepared is None:
+            return
+        pending, client = prepared
+        await self._async_transmit_pending(pending, client, send_guard)
 
-    async def _async_send_tracked_locked(
+    def _prepare_tracked_command_locked(
         self,
         target: str,
         label: str,
@@ -915,19 +924,14 @@ class LinkingTempHub:
         send_guard: Callable[[], str | None] | None = None,
         from_queue: bool = False,
         trace_id: int | None = None,
-    ) -> None:
-        """Send or queue one command while the per-hub command lock is held."""
+    ) -> tuple[PendingCommand, AsyncMoorgenClient] | None:
+        """Reserve a pending slot or coalesce into the queue while holding _command_lock."""
         if not self.allow_control:
             self.health.increment("commands_blocked")
             raise HomeAssistantError("集成当前处于只读模式")
         if not self.available or self._client is None:
             self.health.increment("commands_blocked")
             raise HomeAssistantError("主机尚未连接或协议状态尚未验证")
-
-        def validate_send_guard() -> None:
-            if send_guard is not None and (reason := send_guard()):
-                self._increment_health("commands_blocked")
-                raise HomeAssistantError(reason)
 
         if trace_id is None:
             trace_id = self.health.start_command(target, command_intent(expected))
@@ -964,7 +968,7 @@ class LinkingTempHub:
                 self.last_command_status = f"waiting:{pending.label}"
             self._record_command_queue_depth()
             self._notify("diagnostics")
-            return
+            return None
         if coalesce and not from_queue and self._queued.get(target):
             queued = coalesce_queued(None, self._queued[target], replacement)
             if target == "system" and self._matches_verified_system_state(expected):
@@ -980,37 +984,31 @@ class LinkingTempHub:
                 self.last_command_status = f"confirmed:{label}"
                 self._record_command_queue_depth()
                 self._notify("diagnostics")
-                return
+                return None
             self._queued[target] = queued
             self.last_command_status = f"queued:{label}"
             self.health.increment("commands_coalesced")
             self._record_command_queue_depth()
             self._notify("diagnostics")
-            return
+            return None
         if target == "system" and self._matches_verified_system_state(expected):
             self.health.command_result(trace_id, "unchanged")
             self.last_command_status = f"confirmed:{label}"
             self._record_command_queue_depth()
             self._notify("diagnostics")
-            return
-        now = time.monotonic()
-        if self._last_command_at is not None:
-            remaining = self.command_min_interval - (now - self._last_command_at)
-            if remaining > 0:
-                await asyncio.sleep(remaining)
-        try:
-            validate_send_guard()
-        except HomeAssistantError:
+            return None
+        if send_guard is not None and (reason := send_guard()):
+            self._increment_health("commands_blocked")
             self.health.command_result(trace_id, "blocked")
-            raise
+            raise HomeAssistantError(reason)
         now = time.monotonic()
         pending = PendingCommand(
             label,
             target,
             expected,
             now,
-            now + self.command_confirmation_timeout,
-            first_status_poll_at(now, self.command_confirmation_timeout),
+            float("inf"),
+            float("inf"),
             mac,
             command,
             value,
@@ -1020,31 +1018,84 @@ class LinkingTempHub:
         self._record_command_queue_depth()
         self.last_command_status = f"waiting:{label}"
         self._notify("diagnostics")
-        try:
-            self.health.command_sent(trace_id)
-            if send_guard is None:
-                await self._client.send_command(mac, command, value)
-            else:
-                await self._client.send_command(
-                    mac,
-                    command,
-                    value,
-                    before_write=validate_send_guard,
-                )
-            self.health.increment("commands_sent")
-            self._last_command_at = time.monotonic()
-        except Exception:
-            self.health.command_result(trace_id, "failed")
-            self._pending.pop(target, None)
-            self._record_command_queue_depth()
-            self.last_command_status = f"failed:{label}"
-            _LOGGER.warning(
-                "MC7021 command send failed: target_type=%s command_code=%d attempt=1",
-                self._command_target_type(target),
-                command,
+        return pending, self._client
+
+    async def _async_transmit_pending(
+        self,
+        pending: PendingCommand,
+        client: AsyncMoorgenClient,
+        send_guard: Callable[[], str | None] | None,
+    ) -> None:
+        """Pace and send one reserved command without blocking queue coalescing."""
+
+        def validate_send_guard() -> None:
+            if send_guard is not None and (reason := send_guard()):
+                self._increment_health("commands_blocked")
+                raise HomeAssistantError(reason)
+
+        async with self._send_pace_lock:
+            now = time.monotonic()
+            if self._last_command_at is not None:
+                remaining = self.command_min_interval - (now - self._last_command_at)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+            if self._pending.get(pending.target) is not pending:
+                if not self.available or self._client is not client:
+                    raise HomeAssistantError("主机尚未连接或协议状态尚未验证")
+                return
+            if not self.available or self._client is not client:
+                self._pending.pop(pending.target, None)
+                self.health.command_result(pending.trace_id, "disconnected")
+                self._record_command_queue_depth()
+                raise HomeAssistantError("主机尚未连接或协议状态尚未验证")
+            try:
+                validate_send_guard()
+            except HomeAssistantError:
+                if self._pending.get(pending.target) is pending:
+                    self._pending.pop(pending.target, None)
+                    self.health.command_result(pending.trace_id, "blocked")
+                    self._record_command_queue_depth()
+                    self._notify("diagnostics")
+                raise
+            sent_at = time.monotonic()
+            pending.sent_at = sent_at
+            pending.deadline = sent_at + self.command_confirmation_timeout
+            pending.next_status_poll_at = first_status_poll_at(
+                sent_at, self.command_confirmation_timeout
             )
-            self._notify("diagnostics")
-            raise
+            try:
+                self.health.command_sent(pending.trace_id)
+                if send_guard is None:
+                    await client.send_command(
+                        pending.mac, pending.command, pending.value
+                    )
+                else:
+                    await client.send_command(
+                        pending.mac,
+                        pending.command,
+                        pending.value,
+                        before_write=validate_send_guard,
+                    )
+                self.health.increment("commands_sent")
+                self._last_command_at = time.monotonic()
+            except Exception as error:
+                if self._pending.get(pending.target) is pending:
+                    self._pending.pop(pending.target, None)
+                    self.health.command_result(
+                        pending.trace_id,
+                        "blocked"
+                        if isinstance(error, HomeAssistantError)
+                        else "failed",
+                    )
+                    self._record_command_queue_depth()
+                    self.last_command_status = f"failed:{pending.label}"
+                    _LOGGER.warning(
+                        "MC7021 command send failed: target_type=%s command_code=%d attempt=1",
+                        self._command_target_type(pending.target),
+                        pending.command,
+                    )
+                    self._notify("diagnostics")
+                raise
 
     def _record_coalesced_history(
         self, target: str, retained: list[QueuedCommand], replacement: QueuedCommand
@@ -1058,6 +1109,8 @@ class LinkingTempHub:
             self.health.command_result(replacement.trace_id, "unchanged")
 
     async def _async_dispatch_queued(self) -> None:
+        prepared: tuple[PendingCommand, AsyncMoorgenClient] | None = None
+        queued: QueuedCommand | None = None
         async with self._command_lock:
             ready = [target for target in self._queued if target not in self._pending]
             if not ready:
@@ -1068,7 +1121,7 @@ class LinkingTempHub:
                 self._queued.pop(target, None)
             self._record_command_queue_depth()
             try:
-                await self._async_send_tracked_locked(
+                prepared = self._prepare_tracked_command_locked(
                     queued.target,
                     queued.label,
                     queued.expected,
@@ -1089,6 +1142,20 @@ class LinkingTempHub:
                     queued.command,
                 )
                 self._notify("diagnostics")
+                return
+        if prepared is None or queued is None:
+            return
+        pending, client = prepared
+        try:
+            await self._async_transmit_pending(pending, client, queued.send_guard)
+        except HomeAssistantError:
+            self.last_command_status = f"failed:{queued.label}"
+            _LOGGER.warning(
+                "Queued command was not sent: target_type=%s command_code=%d",
+                self._command_target_type(queued.target),
+                queued.command,
+            )
+            self._notify("diagnostics")
 
     async def _async_poll_pending_status(self, now: float) -> None:
         """Request a fresh status report while commands await confirmation."""
@@ -1149,6 +1216,7 @@ class LinkingTempHub:
             if now >= pending.deadline
         ]
         for target in expired:
+            retry_pending: PendingCommand | None = None
             async with self._command_lock:
                 pending = self._pending.get(target)
                 if pending is None or now < pending.deadline:
@@ -1175,7 +1243,9 @@ class LinkingTempHub:
                     )
                 elif temperature_retry_is_allowed(pending):
                     self.health.increment("commands_timed_out")
-                    await self._async_retry_temperature_command(pending)
+                    pending.deadline = float("inf")
+                    pending.next_status_poll_at = float("inf")
+                    retry_pending = pending
                 else:
                     self.health.command_result(pending.trace_id, "timeout")
                     self._pending.pop(target, None)
@@ -1196,6 +1266,9 @@ class LinkingTempHub:
                         consecutive_timeouts,
                     )
                 self._record_command_queue_depth()
+            if retry_pending is not None:
+                await self._async_retry_temperature_command(retry_pending)
+                self._record_command_queue_depth()
         if expired:
             self._notify("diagnostics")
 
@@ -1203,49 +1276,59 @@ class LinkingTempHub:
         """Retry one unconfirmed thermostat setpoint without reporting failure yet."""
         client = self._client
         if client is None or not self.available:
-            raise ConnectionError("MC7021 session unavailable during command retry")
-        now = time.monotonic()
-        if self._last_command_at is not None:
-            remaining = self.command_min_interval - (now - self._last_command_at)
-            if remaining > 0:
-                await asyncio.sleep(remaining)
-        if self._pending.get(pending.target) is not pending:
-            return
-        retry_at = time.monotonic()
-        pending.attempts += 1
-        self.health.increment("commands_retried")
-        pending.deadline = retry_at + self.command_confirmation_timeout
-        pending.next_status_poll_at = first_status_poll_at(
-            retry_at, self.command_confirmation_timeout
-        )
-        self.last_command_status = f"retrying:{pending.label}"
-        _LOGGER.warning(
-            "Thermostat command confirmation delayed; retrying once: "
-            "target_type=%s command_code=%d attempt=%d "
-            "confirmation_timeout_seconds=%.1f",
-            self._command_target_type(pending.target),
-            pending.command,
-            pending.attempts,
-            self.command_confirmation_timeout,
-        )
-        try:
-            self.health.command_sent(pending.trace_id)
-            await client.send_command(pending.mac, pending.command, pending.value)
-            self.health.increment("commands_sent")
-            self._last_command_at = time.monotonic()
-        except Exception:
-            self.health.command_result(pending.trace_id, "failed")
             if self._pending.get(pending.target) is pending:
                 self._pending.pop(pending.target, None)
-                self.last_command_status = f"failed:{pending.label}"
-                _LOGGER.warning(
-                    "MC7021 command retry send failed: target_type=%s "
-                    "command_code=%d attempt=%d",
-                    self._command_target_type(pending.target),
-                    pending.command,
-                    pending.attempts,
-                )
-            raise
+                self.health.command_result(pending.trace_id, "disconnected")
+                self._record_command_queue_depth()
+            raise ConnectionError("MC7021 session unavailable during command retry")
+        async with self._send_pace_lock:
+            now = time.monotonic()
+            if self._last_command_at is not None:
+                remaining = self.command_min_interval - (now - self._last_command_at)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+            if self._pending.get(pending.target) is not pending:
+                return
+            if not self.available or self._client is not client:
+                self._pending.pop(pending.target, None)
+                self.health.command_result(pending.trace_id, "disconnected")
+                self._record_command_queue_depth()
+                return
+            retry_at = time.monotonic()
+            pending.attempts += 1
+            self.health.increment("commands_retried")
+            pending.deadline = retry_at + self.command_confirmation_timeout
+            pending.next_status_poll_at = first_status_poll_at(
+                retry_at, self.command_confirmation_timeout
+            )
+            self.last_command_status = f"retrying:{pending.label}"
+            _LOGGER.warning(
+                "Thermostat command confirmation delayed; retrying once: "
+                "target_type=%s command_code=%d attempt=%d "
+                "confirmation_timeout_seconds=%.1f",
+                self._command_target_type(pending.target),
+                pending.command,
+                pending.attempts,
+                self.command_confirmation_timeout,
+            )
+            try:
+                self.health.command_sent(pending.trace_id)
+                await client.send_command(pending.mac, pending.command, pending.value)
+                self.health.increment("commands_sent")
+                self._last_command_at = time.monotonic()
+            except Exception:
+                if self._pending.get(pending.target) is pending:
+                    self.health.command_result(pending.trace_id, "failed")
+                    self._pending.pop(pending.target, None)
+                    self.last_command_status = f"failed:{pending.label}"
+                    _LOGGER.warning(
+                        "MC7021 command retry send failed: target_type=%s "
+                        "command_code=%d attempt=%d",
+                        self._command_target_type(pending.target),
+                        pending.command,
+                        pending.attempts,
+                    )
+                raise
 
     async def _async_frame_received(self, frame: YasHcpFrame) -> None:
         if frame.kind != 3 or frame.opcode != 8:

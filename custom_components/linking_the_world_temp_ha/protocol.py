@@ -859,7 +859,7 @@ class AsyncMoorgenClient:
                 self._update_parser_warning_state()
                 await self._emit_parser_changes(before)
                 for frame in frames:
-                    if frame.kind in (1, 2):
+                    if not self._ready and frame.kind in (1, 2):
                         inbox.put_nowait(frame)
                 for frame in frames:
                     _LOGGER.debug(

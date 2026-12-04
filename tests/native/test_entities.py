@@ -31,6 +31,10 @@ from custom_components.linking_the_world_temp_ha.protocol import (
 )
 from custom_components.linking_the_world_temp_ha.runtime import ConnectionStage
 from custom_components.linking_the_world_temp_ha.select import SystemModeSelect
+from custom_components.linking_the_world_temp_ha.sensor import (
+    AutomationHumiditySensor,
+    AutomationTemperatureSensor,
+)
 from custom_components.linking_the_world_temp_ha.switch import (
     SystemPowerSwitch,
     WinterHumidifierSwitch,
@@ -1692,3 +1696,60 @@ async def test_short_term_offline_timeout_is_independent_from_absence_counter(
         f"linking_the_world_temp_ha.{mock_config_entry.entry_id}.panels"
     ]
     assert not stored["data"]["panels"][0]["available"]
+
+
+async def test_forgotten_panel_entities_do_not_raise_key_error_before_reload(
+    hass, mock_config_entry
+):
+    """Entities tolerate a removed panel between forget and entry reload."""
+    hub = LinkingTempHub(hass, mock_config_entry, HealthTracker())
+    hub.controller_device_id = "controller-device-id"
+    mac_hex = "ff00ffffffff01ff"
+    hub.thermostats[mac_hex] = ThermostatState(
+        mac=bytes.fromhex(mac_hex),
+        room_id="r0100",
+        target_temperature=23,
+        current_temperature=25.0,
+        humidity=55,
+        power="ON",
+        available=True,
+    )
+    room = RoomThermostat(hub, mac_hex)
+    room.hass = hass
+
+    await hub.async_forget_panel(mac_hex)
+
+    assert not room.available
+    assert room.native_current_temperature is None
+    assert room.native_target_temperature is None
+    assert room.current_humidity is None
+    assert room.hvac_mode == HVACMode.OFF
+    assert room.device_info["via_device_id"] == "controller-device-id"
+    room._update_device_name()
+
+
+def test_startup_cache_applies_only_to_room_climate_not_automation_sensors(
+    hass, mock_config_entry
+):
+    """Only RoomThermostat exposes startup-cached readings before live reports."""
+    hub = LinkingTempHub(hass, mock_config_entry, HealthTracker())
+    mac_hex = "ff00ffffffff01ff"
+    hub._startup_cached_macs.add(mac_hex)
+    hub.thermostats[mac_hex] = ThermostatState(
+        mac=bytes.fromhex(mac_hex),
+        room_id="r0100",
+        current_temperature=24.6,
+        humidity=58,
+        available=False,
+    )
+
+    room = RoomThermostat(hub, mac_hex)
+    temp_sensor = AutomationTemperatureSensor(hub, mac_hex)
+    humidity_sensor = AutomationHumiditySensor(hub, mac_hex)
+
+    assert room.available is True
+    assert room.assumed_state is True
+    assert temp_sensor.available is False
+    assert temp_sensor.assumed_state is False
+    assert humidity_sensor.available is False
+    assert humidity_sensor.assumed_state is False

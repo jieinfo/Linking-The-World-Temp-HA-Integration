@@ -9,12 +9,15 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+from homeassistant.components.sensor import SensorDeviceClass
 
 import custom_components.linking_the_world_temp_ha.hub as hub_module
 from custom_components.linking_the_world_temp_ha.binary_sensor import (
     ControllerConnectionSensor,
     ProtocolVerifiedSensor,
 )
+from custom_components.linking_the_world_temp_ha.climate import RoomThermostat
 from custom_components.linking_the_world_temp_ha.diagnostics import (
     async_get_config_entry_diagnostics,
     build_anonymous_panel_map,
@@ -734,3 +737,41 @@ async def test_diagnostic_entities_remain_available_and_use_safe_stable_states(
     assert ProtocolVerifiedSensor(hub).available
     assert not ControllerConnectionSensor(hub).is_on
     assert not ProtocolVerifiedSensor(hub).is_on
+
+
+def test_diagnostic_entities_expose_standard_device_classes_and_disconnected_protocol(
+    hass, mock_config_entry
+) -> None:
+    """Enum diagnostics and connectivity sensors publish standard HA metadata."""
+    hub = LinkingTempHub(hass, mock_config_entry, HealthTracker())
+    hub.protocol_status = "disconnected"
+    descriptions = {description.key: description for description in DIAGNOSTICS}
+
+    assert (
+        ControllerConnectionSensor(hub).device_class
+        is BinarySensorDeviceClass.CONNECTIVITY
+    )
+    protocol_sensor = DiagnosticSensor(hub, descriptions["protocol_status"])
+    assert protocol_sensor.native_value == "disconnected"
+
+    for key in (
+        "connection_stage",
+        "connection_error",
+        "protocol_status",
+        "control_permission",
+        "last_command",
+    ):
+        sensor = DiagnosticSensor(hub, descriptions[key])
+        assert sensor.device_class is SensorDeviceClass.ENUM
+        assert sensor.options is not None
+        assert sensor.native_value in sensor.options
+
+
+def test_room_thermostat_uses_translation_key_without_hardcoded_name(
+    hass, mock_config_entry
+) -> None:
+    """RoomThermostat must let HA resolve its localized entity name."""
+    hub = LinkingTempHub(hass, mock_config_entry, HealthTracker())
+    entity = RoomThermostat(hub, "ff00ffffffff01ff")
+    assert "name" not in RoomThermostat.__dict__
+    assert entity.translation_key == "room_thermostat"
