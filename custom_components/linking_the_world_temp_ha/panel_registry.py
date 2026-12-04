@@ -16,7 +16,9 @@ from .const import DOMAIN
 
 PANEL_STORE_VERSION = 3
 STALE_PANEL_SECONDS = 30 * 24 * 60 * 60
-SAVE_DELAY_SECONDS = 1
+STRUCTURAL_SAVE_DELAY_SECONDS = 5
+ROUTINE_SAVE_DELAY_SECONDS = 60
+SAVE_DELAY_SECONDS = STRUCTURAL_SAVE_DELAY_SECONDS
 
 
 def _panel_store_key(entry_id: str) -> str:
@@ -210,6 +212,7 @@ class PanelRegistry:
                 self._advance_observed(now_utc, monotonic_now)
         record = self.records.get(normalized_mac)
         is_new = record is None
+        structural_change = is_new
         if record is None:
             record = PanelRecord(
                 mac_hex=normalized_mac,
@@ -224,12 +227,17 @@ class PanelRegistry:
             )
             self.records[normalized_mac] = record
         else:
+            structural_change = record.room_id != room_id
             record.room_id = room_id
             record.last_report_utc = now_utc
             record.available = True
             record.monitored_absence_seconds = 0.0
             record.checkpoint_utc = now_utc if self._monitoring_active else None
-        self._schedule_save()
+        self._schedule_save(
+            STRUCTURAL_SAVE_DELAY_SECONDS
+            if structural_change
+            else ROUTINE_SAVE_DELAY_SECONDS
+        )
         return is_new
 
     async def async_pause_monitoring(self, now_utc: datetime) -> None:
@@ -244,7 +252,7 @@ class PanelRegistry:
             record.available = False
             record.checkpoint_utc = None
         if changed:
-            self._schedule_save()
+            self._schedule_save(ROUTINE_SAVE_DELAY_SECONDS)
 
     async def async_set_panel_available(self, mac_hex: str, available: bool) -> bool:
         """Persist one panel's short-term availability without changing absence facts."""
@@ -255,7 +263,7 @@ class PanelRegistry:
         if record is None or record.available is available:
             return False
         record.available = available
-        self._schedule_save()
+        self._schedule_save(ROUTINE_SAVE_DELAY_SECONDS)
         return True
 
     async def async_note_valid_measurements(
@@ -287,9 +295,16 @@ class PanelRegistry:
             and record.last_humidity == humidity
         ):
             return False
+        first_measurements = (
+            record.last_temperature is None or record.last_humidity is None
+        )
         record.last_temperature = normalized_temperature
         record.last_humidity = humidity
-        self._schedule_save()
+        self._schedule_save(
+            STRUCTURAL_SAVE_DELAY_SECONDS
+            if first_measurements
+            else ROUTINE_SAVE_DELAY_SECONDS
+        )
         return True
 
     async def async_set_room_name(self, room_id: str, name: str) -> bool:
@@ -299,7 +314,7 @@ class PanelRegistry:
         if self.room_names.get(room_id) == name:
             return False
         self.room_names[room_id] = name
-        self._schedule_save()
+        self._schedule_save(STRUCTURAL_SAVE_DELAY_SECONDS)
         return True
 
     async def async_flush(self) -> None:
@@ -311,7 +326,7 @@ class PanelRegistry:
         normalized_mac = _normalize_mac(mac_hex)
         if normalized_mac is None or self.records.pop(normalized_mac, None) is None:
             return
-        self._schedule_save()
+        self._schedule_save(STRUCTURAL_SAVE_DELAY_SECONDS)
 
     @property
     def stale_macs(self) -> tuple[str, ...]:
@@ -336,7 +351,7 @@ class PanelRegistry:
             record.checkpoint_utc = now_utc
         self._checkpoint_monotonic = monotonic_now
         if changed:
-            self._schedule_save()
+            self._schedule_save(ROUTINE_SAVE_DELAY_SECONDS)
 
     def _must_rebaseline(self, monotonic_now: float) -> bool:
         """A restart, clock regression, or broken status continuity starts a new interval."""
@@ -354,7 +369,7 @@ class PanelRegistry:
         self._checkpoint_monotonic = monotonic_now
         for record in self.records.values():
             record.checkpoint_utc = now_utc
-        self._schedule_save()
+        self._schedule_save(ROUTINE_SAVE_DELAY_SECONDS)
 
     def _monotonic(self, value: float | None) -> float:
         monotonic_now = self._monotonic_clock() if value is None else value
@@ -363,8 +378,8 @@ class PanelRegistry:
         return float(monotonic_now)
 
     @callback
-    def _schedule_save(self) -> None:
-        self._store.async_delay_save(self._serialize, SAVE_DELAY_SECONDS)
+    def _schedule_save(self, delay: float = ROUTINE_SAVE_DELAY_SECONDS) -> None:
+        self._store.async_delay_save(self._serialize, delay)
 
     @callback
     def _serialize(self) -> dict[str, Any]:

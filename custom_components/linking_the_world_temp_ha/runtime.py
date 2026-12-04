@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntry
 
@@ -46,4 +46,4 @@ class LinkingTempRuntime:
     panel_registry: PanelRegistry
 
 
-LinkingTempConfigEntry: TypeAlias = ConfigEntry[LinkingTempRuntime]
+type LinkingTempConfigEntry = ConfigEntry[LinkingTempRuntime]

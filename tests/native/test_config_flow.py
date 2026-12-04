@@ -7,13 +7,16 @@ from time import monotonic
 
 import pytest
 import voluptuous as vol
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryState, OptionsFlowWithReload
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.selector import TextSelector, TextSelectorType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.linking_the_world_temp_ha.config_flow import (
+    LinkingOptionsFlow,
     _connection_schema,
     _normalize_connection_data,
+    _reauth_schema,
     _validate_host,
 )
 from custom_components.linking_the_world_temp_ha.const import DOMAIN
@@ -59,6 +62,8 @@ class ConfigFlowTest(unittest.TestCase):
         self.assertEqual(normalized["client_id"], "ff9549d5891998e5")
         self.assertEqual(normalized["tech_system_mac"], "ff00ffffffff00ff")
         self.assertEqual(_validate_host("MC7021.LOCAL."), "mc7021.local")
+        self.assertEqual(_validate_host("MC7021"), "mc7021")
+        self.assertEqual(_validate_host("controller-01"), "controller-01")
         self.assertEqual(_validate_host("2001:0DB8::1"), "2001:db8::1")
 
     def test_invalid_connection_data_is_rejected(self) -> None:
@@ -73,14 +78,27 @@ class ConfigFlowTest(unittest.TestCase):
         }
         for field, value in (
             ("host", "not a host"),
+            ("host", "-bad"),
+            ("host", "bad-"),
+            ("host", "a..b"),
+            ("host", "mc7021:9000"),
+            ("host", "http://mc7021"),
             ("client_id", "invalid"),
             ("tech_system_mac", "invalid"),
         ):
-            with self.subTest(field=field):
+            with self.subTest(field=field, value=value):
                 data = dict(valid)
                 data[field] = value
                 with self.assertRaises((ValueError, vol.Invalid)):
                     _normalize_connection_data(data)
+
+    def test_password_fields_use_password_selector(self) -> None:
+        """Both connection and reauth forms mask password inputs via TextSelector."""
+        for schema in (_connection_schema(), _reauth_schema({"username": "admin"})):
+            validators = {key.schema: validator for key, validator in schema.schema.items()}
+            password_validator = validators["password"]
+            self.assertIsInstance(password_validator, TextSelector)
+            self.assertEqual(password_validator.config["type"], TextSelectorType.PASSWORD)
 
 
 if __name__ == "__main__":
@@ -193,6 +211,8 @@ async def test_reauth_only_requests_credentials_and_updates_same_entry(
         calls.append(dict(data))
 
     monkeypatch.setattr(config_flow, "_async_validate_connection", validate)
+    reloaded: list[str] = []
+    monkeypatch.setattr(hass.config_entries, "async_schedule_reload", reloaded.append)
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
         context={"source": "reauth", "entry_id": mock_config_entry.entry_id},
@@ -210,6 +230,7 @@ async def test_reauth_only_requests_credentials_and_updates_same_entry(
 
     assert result["type"] == "abort"
     assert result["reason"] == "reauth_successful"
+    assert reloaded == [mock_config_entry.entry_id]
     assert mock_config_entry.data["username"] == "new-admin"
     assert mock_config_entry.data["password"] == "new-secret"
     assert len(hass.config_entries.async_entries(DOMAIN)) == 1
@@ -259,10 +280,10 @@ async def test_reauth_rejection_keeps_existing_credentials_and_shows_error(
     assert defaults == {"username": "wrong", "password": "wrong"}
 
 
-async def test_reauth_updates_once_and_uses_the_entry_update_listener(
+async def test_reauth_updates_and_schedules_single_reload_without_update_listener(
     hass, mock_config_entry, monkeypatch
 ) -> None:
-    """A real reauth flow updates once; the registered listener owns reload."""
+    """Reauth uses async_update_reload_and_abort without requiring an update listener."""
     import custom_components.linking_the_world_temp_ha.config_flow as config_flow
 
     mock_config_entry.add_to_hass(hass)
@@ -270,12 +291,9 @@ async def test_reauth_updates_once_and_uses_the_entry_update_listener(
         mock_config_entry,
         unique_id=f"{mock_config_entry.data['host']}:{mock_config_entry.data['port']}",
     )
-    updates: list[object] = []
-
-    async def update_listener(_hass, entry) -> None:
-        updates.append(entry)
-
-    mock_config_entry.add_update_listener(update_listener)
+    assert not mock_config_entry.update_listeners
+    reloaded: list[str] = []
+    monkeypatch.setattr(hass.config_entries, "async_schedule_reload", reloaded.append)
 
     async def validate(_data) -> None:
         return None
@@ -294,7 +312,7 @@ async def test_reauth_updates_once_and_uses_the_entry_update_listener(
 
     assert result["type"] == "abort"
     assert result["reason"] == "reauth_successful"
-    assert updates == [mock_config_entry]
+    assert reloaded == [mock_config_entry.entry_id]
 
 
 async def test_user_flow_creates_a_normalized_entry_after_a_real_handshake(
@@ -360,6 +378,8 @@ async def test_reconfigure_updates_the_same_entry_and_rejects_duplicate_target(
         return None
 
     monkeypatch.setattr(config_flow, "_async_validate_connection", validate)
+    reloaded: list[str] = []
+    monkeypatch.setattr(hass.config_entries, "async_schedule_reload", reloaded.append)
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
         context={"source": "reconfigure", "entry_id": mock_config_entry.entry_id},
@@ -373,6 +393,7 @@ async def test_reconfigure_updates_the_same_entry_and_rejects_duplicate_target(
     assert result["reason"] == "reconfigure_successful"
     assert mock_config_entry.data["host"] == "10.0.0.2"
     assert mock_config_entry.unique_id == "10.0.0.2:9000"
+    assert reloaded == [mock_config_entry.entry_id]
 
     duplicate = mock_config_entry.__class__(
         domain=DOMAIN,
@@ -425,16 +446,21 @@ async def test_reconfigure_rejects_normalized_duplicate_before_connecting(
     assert result["reason"] == "already_configured"
 
 
-async def test_options_flow_validates_runtime_safety_ranges(hass, mock_config_entry) -> None:
-    """Options expose safety defaults and reject impossible timeout values."""
+async def test_options_flow_validates_runtime_safety_ranges(
+    hass, mock_config_entry, monkeypatch
+) -> None:
+    """Options use OptionsFlowWithReload, expose safety defaults, and reject invalid values."""
+    assert issubclass(LinkingOptionsFlow, OptionsFlowWithReload)
     mock_config_entry.add_to_hass(hass)
+    reloaded: list[str] = []
+    monkeypatch.setattr(hass.config_entries, "async_schedule_reload", reloaded.append)
     result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
     assert result["type"] == "form"
     assert result["step_id"] == "init"
     option_names = {str(marker) for marker in result["data_schema"].schema}
     assert "enable_experimental_energy_control" not in option_names
 
-    with pytest.raises(Exception):
+    with pytest.raises((vol.Invalid, ValueError)):
         await hass.config_entries.options.async_configure(
             result["flow_id"],
             user_input={
@@ -459,6 +485,7 @@ async def test_options_flow_validates_runtime_safety_ranges(hass, mock_config_en
     assert result["type"] == "create_entry"
     assert result["data"]["allow_control"] is False
     assert "enable_experimental_energy_control" not in result["data"]
+    assert reloaded == [mock_config_entry.entry_id]
 
 
 async def test_user_flow_labels_invalid_and_unexpected_input_without_tracebacks(
@@ -583,12 +610,7 @@ async def test_reauth_schedules_reload_when_loaded_entry_credentials_are_unchang
         unique_id=f"{mock_config_entry.data['host']}:{mock_config_entry.data['port']}",
     )
     mock_config_entry.mock_state(hass, ConfigEntryState.LOADED)
-    listener_calls: list[object] = []
-
-    async def listener(_hass, entry) -> None:
-        listener_calls.append(entry)
-
-    mock_config_entry.add_update_listener(listener)
+    assert not mock_config_entry.update_listeners
     reloaded: list[str] = []
     monkeypatch.setattr(
         hass.config_entries, "async_schedule_reload", reloaded.append
@@ -613,6 +635,20 @@ async def test_reauth_schedules_reload_when_loaded_entry_credentials_are_unchang
 
     assert result["type"] == "abort"
     assert result["reason"] == "reauth_successful"
-    assert listener_calls == []
     assert reloaded == [mock_config_entry.entry_id]
     mock_config_entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
+def test_single_label_hostnames_and_password_selectors_are_supported() -> None:
+    """Single-label LAN hostnames are accepted and password fields use TextSelector."""
+    assert _validate_host("mc7021") == "mc7021"
+    assert _validate_host("MC7021-01.") == "mc7021-01"
+    for invalid_host in ("not a host", "-bad", "bad-", "a..b", "mc7021:9000", "http://mc7021"):
+        with pytest.raises(vol.Invalid):
+            _validate_host(invalid_host)
+
+    for schema in (_connection_schema(), _reauth_schema({"username": "admin"})):
+        validators = {key.schema: validator for key, validator in schema.schema.items()}
+        password_validator = validators["password"]
+        assert isinstance(password_validator, TextSelector)
+        assert password_validator.config["type"] == TextSelectorType.PASSWORD

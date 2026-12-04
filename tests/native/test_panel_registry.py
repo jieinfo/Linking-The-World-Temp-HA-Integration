@@ -358,3 +358,59 @@ def test_registry_rejects_naive_dates_and_invalid_storage_shapes() -> None:
     assert registry_module._parse_utc("2026-08-24T00:00:00") is None
     assert registry_module._normalize_mac(None) is None
     assert PanelRegistry._record_from_storage([]) is None
+
+
+async def test_graded_save_delays_distinguish_structural_and_routine_updates(
+    hass, monkeypatch
+) -> None:
+    """Structural changes persist quickly (5s) while routine telemetry batches (60s)."""
+    now = utc("2026-08-24T00:00:00")
+    monotonic = [0.0]
+    registry = PanelRegistry(
+        hass,
+        "graded-saves",
+        clock=lambda: now,
+        monotonic_clock=lambda: monotonic[0],
+    )
+    delays: list[float] = []
+    monkeypatch.setattr(
+        registry._store,
+        "async_delay_save",
+        lambda _data_func, delay=0: delays.append(delay),
+    )
+
+    # New panel discovery -> structural (5s)
+    await registry.async_note_panel_report("ff00ffffffff01ff", "r0100", now)
+    assert delays[-1] == registry_module.STRUCTURAL_SAVE_DELAY_SECONDS
+
+    # First cached measurement for a panel -> structural (5s)
+    await registry.async_note_valid_measurements("ff00ffffffff01ff", 23.5, 55)
+    assert delays[-1] == registry_module.STRUCTURAL_SAVE_DELAY_SECONDS
+
+    # Subsequent measurement change -> routine (60s)
+    await registry.async_note_valid_measurements("ff00ffffffff01ff", 24.0, 56)
+    assert delays[-1] == registry_module.ROUTINE_SAVE_DELAY_SECONDS
+
+    # Routine report for existing panel in same room -> routine (60s)
+    await registry.async_note_panel_report("ff00ffffffff01ff", "r0100", now)
+    assert delays[-1] == registry_module.ROUTINE_SAVE_DELAY_SECONDS
+
+    # Panel moving to a different room -> structural (5s)
+    await registry.async_note_panel_report("ff00ffffffff01ff", "r0200", now)
+    assert delays[-1] == registry_module.STRUCTURAL_SAVE_DELAY_SECONDS
+
+    # Room rename -> structural (5s)
+    await registry.async_set_room_name("r0200", "主卧")
+    assert delays[-1] == registry_module.STRUCTURAL_SAVE_DELAY_SECONDS
+
+    # Status stream / availability / pause -> routine (60s)
+    await registry.async_note_status_stream(now)
+    assert delays[-1] == registry_module.ROUTINE_SAVE_DELAY_SECONDS
+    await registry.async_set_panel_available("ff00ffffffff01ff", False)
+    assert delays[-1] == registry_module.ROUTINE_SAVE_DELAY_SECONDS
+    await registry.async_pause_monitoring(now)
+    assert delays[-1] == registry_module.ROUTINE_SAVE_DELAY_SECONDS
+
+    # Panel deletion -> structural (5s)
+    await registry.async_delete_panel("ff00ffffffff01ff")
+    assert delays[-1] == registry_module.STRUCTURAL_SAVE_DELAY_SECONDS

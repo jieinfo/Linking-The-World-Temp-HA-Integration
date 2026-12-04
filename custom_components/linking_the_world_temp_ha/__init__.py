@@ -67,7 +67,6 @@ async def async_setup_entry(
         runtime_assigned = True
         hub.controller_device_id = _register_controller_device(hass, entry)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-        entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
         return True
     except BaseException:
         try:
@@ -76,7 +75,7 @@ async def async_setup_entry(
             _LOGGER.exception("Could not clean up controller runtime after setup failure")
         if runtime_assigned:
             try:
-                entry.runtime_data = None
+                entry.runtime_data = None  # type: ignore[assignment]
             except BaseException:  # pragma: no cover - preserve the setup failure.
                 _LOGGER.exception("Could not clear failed controller runtime data")
         raise
@@ -98,9 +97,3 @@ async def async_remove_entry(
     """Clean up private state that otherwise outlives a removed config entry."""
     async_delete_entry_issues(hass, entry.entry_id)
     await async_remove_panel_storage(hass, entry.entry_id)
-
-
-async def _async_reload_entry(
-    hass: HomeAssistant, entry: LinkingTempConfigEntry
-) -> None:
-    await hass.config_entries.async_reload(entry.entry_id)

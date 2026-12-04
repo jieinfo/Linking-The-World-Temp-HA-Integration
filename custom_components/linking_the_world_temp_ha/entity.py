@@ -52,6 +52,7 @@ class LinkingThermostatEntity(LinkingTempEntity):
     def __init__(self, hub: LinkingTempHub, mac_hex: str, key: str) -> None:
         super().__init__(hub, f"thermostat_{mac_hex}_{key}")
         self.mac_hex = mac_hex
+        self._last_synced_device_name: str | None = None
 
     @property
     def available(self) -> bool:
@@ -80,20 +81,14 @@ class LinkingThermostatEntity(LinkingTempEntity):
             via_device_id=self.hub.controller_device_id,
         )
 
-    async def async_added_to_hass(self) -> None:
-        await super().async_added_to_hass()
-        self.async_on_remove(
-            self.hub.async_add_listener(
-                self._update_device_name, scopes={f"thermostat_{self.mac_hex}"}
-            )
-        )
-        self._update_device_name()
-
     @callback
     def _update_device_name(self) -> None:
         """Apply a room name that may arrive after the entity was registered."""
         thermostat = self.hub.thermostats.get(self.mac_hex)
         if thermostat is None:
+            return
+        name = self.hub.thermostat_name(thermostat)
+        if name == self._last_synced_device_name:
             return
         registry = dr.async_get(self.hass)
         try:
@@ -107,6 +102,6 @@ class LinkingThermostatEntity(LinkingTempEntity):
         device = registry.async_get(device_id)
         if device is None:
             return
-        name = self.hub.thermostat_name(thermostat)
         if device.name != name:
             registry.async_update_device(device.id, name=name)
+        self._last_synced_device_name = name
